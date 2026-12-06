@@ -31,4 +31,16 @@ class MtvWorldUiRenderResourcesTest {
         assertEquals(0, first.get());
         assertEquals(1, second.get());
     }
+
+    @Test
+    void clearInvokesInputResetBeforeTextureCleanup() {
+        var events = new java.util.ArrayList<String>();
+        var resources = new MtvWorldUiRenderResources();
+        resources.setInputReset(() -> events.add("input-reset"));
+        resources.setTextureCleanup(() -> events.add("texture-cleanup"));
+
+        resources.clear();
+
+        assertEquals(java.util.List.of("input-reset", "texture-cleanup"), events);
+    }
 }

@@ -17,10 +17,15 @@ public final class HudBindingService implements Listener {
 
     private final Plugin plugin;
     private final NamespacedKey pdcKey;
+    private volatile boolean closed;
 
     public HudBindingService(Plugin plugin) {
         this.plugin = plugin;
         this.pdcKey = new NamespacedKey(plugin, PDC_KEY);
+    }
+
+    public void shutdown() {
+        closed = true;
     }
 
     @EventHandler
@@ -91,6 +96,9 @@ public final class HudBindingService implements Listener {
     }
 
     private void sendPayload(Player player, String channelId, String trigger) {
+        if (closed || !plugin.isEnabled()) {
+            return;
+        }
         String resolvedChannelId = channelId == null ? "" : channelId;
         try {
             player.sendPluginMessage(plugin, MtvChannelProtocol.CHANNEL_HUD_BINDING,

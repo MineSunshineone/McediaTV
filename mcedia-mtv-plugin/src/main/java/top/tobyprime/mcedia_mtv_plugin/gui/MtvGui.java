@@ -277,22 +277,26 @@ public class MtvGui {
     public void shutdown() {
         if (closed) return;
         closed = true;
-        var playersToClose = new ArrayList<Player>();
-        for (var player : Bukkit.getOnlinePlayers()) {
-            if (isMtvInventory(player.getOpenInventory().getTopInventory())) {
-                playersToClose.add(player);
-            }
-        }
-        for (var player : playersToClose) {
-            if (plugin.isEnabled()) {
-                player.getScheduler().run(plugin, task -> {
-                    if (isMtvInventory(player.getOpenInventory().getTopInventory())) {
-                        player.closeInventory();
+        // During full server shutdown Paper/Folia disconnects all players directly;
+        // calling player.getOpenInventory()/closeInventory() off-region on Folia throws
+        // and can stall/abort onDisable() before database cleanup runs.
+        try {
+            if (!Bukkit.getServer().isStopping()) {
+                for (var player : Bukkit.getOnlinePlayers()) {
+                    if (Bukkit.isOwnedByCurrentRegion(player)) {
+                        if (isMtvInventory(player.getOpenInventory().getTopInventory())) {
+                            player.closeInventory();
+                        }
+                    } else if (plugin.isEnabled()) {
+                        player.getScheduler().run(plugin, task -> {
+                            if (isMtvInventory(player.getOpenInventory().getTopInventory())) {
+                                player.closeInventory();
+                            }
+                        }, null);
                     }
-                }, null);
-            } else if (isMtvInventory(player.getOpenInventory().getTopInventory())) {
-                player.closeInventory();
+                }
             }
+        } catch (Exception ignored) {
         }
         playerNavs.clear();
     }

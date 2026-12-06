@@ -83,6 +83,22 @@ public final class McediaMtvPlugin extends JavaPlugin {
     @Override
     public void onDisable() {
         var currentManager = this.manager;
+        if (audiencePruneTask != null) {
+            try {
+                audiencePruneTask.cancel();
+            } catch (Exception e) {
+                getLogger().warning("Failed to cancel audience prune task: " + e.getMessage());
+            }
+            audiencePruneTask = null;
+        }
+        if (channelSyncTask != null) {
+            try {
+                channelSyncTask.cancel();
+            } catch (Exception e) {
+                getLogger().warning("Failed to cancel channel sync task: " + e.getMessage());
+            }
+            channelSyncTask = null;
+        }
         if (currentManager != null) {
             currentManager.getChannelService().setChangeListener(null);
             currentManager.getChannelService().setPlaylistChangeListener(null);
@@ -90,25 +106,33 @@ public final class McediaMtvPlugin extends JavaPlugin {
             currentManager.setPlayerStateChangeListener(null);
             currentManager.setPlayerRemovedListener(null);
         }
-        if (audiencePruneTask != null) {
-            audiencePruneTask.cancel();
-            audiencePruneTask = null;
-        }
-        if (channelSyncTask != null) {
-            channelSyncTask.cancel();
-            channelSyncTask = null;
+        if (hudBindingService != null) {
+            hudBindingService.shutdown();
+            hudBindingService = null;
         }
         if (networkService != null) {
-            networkService.shutdown();
+            try {
+                networkService.shutdown();
+            } catch (Exception e) {
+                getLogger().warning("Failed to shut down MTV network service: " + e.getMessage());
+            }
             networkService = null;
         }
         if (gui != null) {
-            gui.shutdown();
+            try {
+                gui.shutdown();
+            } catch (Exception e) {
+                getLogger().warning("Failed to shut down MTV GUI: " + e.getMessage());
+            }
             gui = null;
         }
         if (currentManager != null) {
-            currentManager.getChannelService().shutdown();
-            // Close SQLite connection
+            try {
+                currentManager.getChannelService().shutdown();
+            } catch (Exception e) {
+                getLogger().warning("Failed to shut down MTV channel service: " + e.getMessage());
+            }
+            // Close SQLite connection after write-behind flush completes (or times out).
             var repo = currentManager.getChannelService().getRepository();
             if (repo instanceof SqLiteChannelRepository sqliteRepo) {
                 try {

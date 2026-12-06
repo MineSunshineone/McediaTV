@@ -59,8 +59,10 @@ public final class WorldUiControlDispatcher {
             return;
         }
 
+        // Capture player's world on the player's own region thread before hopping to the MTV entity's region.
+        String playerWorldName = player.getWorld() != null ? player.getWorld().getName() : null;
         manager.withManagedPlayer(request.targetMtvUuid(), target -> {
-            dispatchResolved(player, target, request, resultConsumer);
+            dispatchResolved(player, playerWorldName, target, request, resultConsumer);
             return Boolean.TRUE;
         }, found -> {
             if (!Boolean.TRUE.equals(found)) {
@@ -75,8 +77,14 @@ public final class WorldUiControlDispatcher {
      */
     void dispatchResolved(Player player, ManagedMtvPlayer target, WorldUiControlRequest request,
                           Consumer<WorldUiControlResult> done) {
+        String playerWorldName = player != null && player.getWorld() != null ? player.getWorld().getName() : null;
+        dispatchResolved(player, playerWorldName, target, request, done);
+    }
+
+    private void dispatchResolved(Player player, String playerWorldName, ManagedMtvPlayer target,
+                                  WorldUiControlRequest request, Consumer<WorldUiControlResult> done) {
         long revision = revisionFor(target, request);
-        WorldUiControlError targetError = validateTarget(player, target, request);
+        WorldUiControlError targetError = validateTarget(playerWorldName, target, request);
         if (targetError != WorldUiControlError.NONE) {
             done.accept(rejected(request, targetError, revision));
             return;
@@ -88,25 +96,27 @@ public final class WorldUiControlDispatcher {
             done.accept(rejected(request, WorldUiControlError.CHANNEL_MISMATCH, 0L));
             return;
         }
-        revision = state.getRevision();
-        if (!binding.channelId().equals(request.channelId())) {
-            done.accept(rejected(request, WorldUiControlError.CHANNEL_MISMATCH, revision));
-            return;
+        WorldUiControlError argumentError;
+        synchronized (state) {
+            revision = state.getRevision();
+            if (!binding.channelId().equals(request.channelId())) {
+                done.accept(rejected(request, WorldUiControlError.CHANNEL_MISMATCH, revision));
+                return;
+            }
+            if (!canControlTargetBinding(player, target, binding)) {
+                done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
+                return;
+            }
+            if (!channelService.canControlChannelPlayback(player, state)) {
+                done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
+                return;
+            }
+            if (request.operation().changesChannelRevision() && request.expectedRevision() != revision) {
+                done.accept(rejected(request, WorldUiControlError.STALE_REVISION, revision));
+                return;
+            }
+            argumentError = validateArgument(request, state);
         }
-        if (!canControlTargetBinding(player, target, binding)) {
-            done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
-            return;
-        }
-        if (!channelService.canControlChannelPlayback(player, state)) {
-            done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
-            return;
-        }
-        if (request.operation().changesChannelRevision() && request.expectedRevision() != revision) {
-            done.accept(rejected(request, WorldUiControlError.STALE_REVISION, revision));
-            return;
-        }
-
-        WorldUiControlError argumentError = validateArgument(request, state);
         if (argumentError != WorldUiControlError.NONE) {
             done.accept(rejected(request, argumentError, revision));
             return;
@@ -134,7 +144,8 @@ public final class WorldUiControlDispatcher {
         }
 
         boolean changed = executeChannelOperation(player, request, binding.channelId());
-        long latestRevision = channelService.ensureChannelState(binding.channelId()).getRevision();
+        var updatedState = channelService.ensureChannelState(binding.channelId());
+        long latestRevision = updatedState == null ? revision : updatedState.getRevision();
         done.accept(changed
                 ? WorldUiControlResult.accepted(request.requestId(), latestRevision)
                 : rejected(request, WorldUiControlError.INVALID_ARGUMENT, latestRevision));
@@ -217,7 +228,7 @@ public final class WorldUiControlDispatcher {
         };
     }
 
-    private WorldUiControlError validateTarget(Player player, ManagedMtvPlayer target, WorldUiControlRequest request) {
+    private WorldUiControlError validateTarget(String playerWorldName, ManagedMtvPlayer target, WorldUiControlRequest request) {
         if (target == null || target.getUuid() == null || !request.targetMtvUuid().equals(target.getUuid())) {
             return WorldUiControlError.TARGET_NOT_FOUND;
         }
@@ -227,8 +238,8 @@ public final class WorldUiControlDispatcher {
         if (target.findScreen(request.screenId()) == null) {
             return WorldUiControlError.SCREEN_NOT_FOUND;
         }
-        if (player.getWorld() == null || target.getWorld() == null
-                || !target.getWorld().equals(player.getWorld().getName())) {
+        if (playerWorldName == null || target.getWorld() == null
+                || !target.getWorld().equals(playerWorldName)) {
             return WorldUiControlError.WORLD_MISMATCH;
         }
         return WorldUiControlError.NONE;

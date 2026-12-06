@@ -20,6 +20,7 @@ import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiControlStateCache;
 import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiPlaylistCache;
 import top.tobyprime.mcedia_mtv.client.channel.worldui.MtvWorldUiWatchPayload;
 import top.tobyprime.mcedia_mtv.client.channel.worldui.MtvWorldUiUnwatchPayload;
+import top.tobyprime.mcedia_mtv.client.worldui.MtvWorldUiRenderResources;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -89,7 +90,10 @@ public final class MtvClientChannelPayloads {
         );
         lifecycle.onJoin();
         WorldUiCapabilityState.getInstance().clear();
+        WorldUiControlSender.getInstance().clearResult();
         WorldUiPlaylistCache.getInstance().clear();
+        MtvWorldUiRenderResources.getInstance().clear();
+        WorldUiControlStateCache.getInstance().clear();
         LOGGER.info("Open MTV client channel state: server={}, existing sessions retained for join payloads",
                 client.getCurrentServer() == null ? "singleplayer" : client.getCurrentServer().ip);
     }
@@ -103,6 +107,9 @@ public final class MtvClientChannelPayloads {
                 client.getCurrentServer() == null ? "singleplayer" : client.getCurrentServer().ip);
         lifecycle.onDisconnect();
         WorldUiCapabilityState.getInstance().clear();
+        WorldUiControlSender.getInstance().clearResult();
         WorldUiPlaylistCache.getInstance().clear();
+        MtvWorldUiRenderResources.getInstance().clear();
+        WorldUiControlStateCache.getInstance().clear();
     }
 }

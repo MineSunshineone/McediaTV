@@ -23,6 +23,8 @@ import top.tobyprime.mcedia_mtv_plugin.model.ScreenPeripheralConfigModel;
 import top.tobyprime.mcedia_mtv_plugin.model.SpeakerPeripheralConfigModel;
 import top.tobyprime.mcedia_mtv_plugin.util.InteractionDataCommandBridge;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -31,6 +33,20 @@ import java.util.function.Function;
 
 public class MtvPlayerManager {
     private static final Logger LOGGER = LoggerFactory.getLogger(MtvPlayerManager.class);
+    private static final Method CRAFT_UNWRAP_METHOD = resolveCraftUnwrap();
+
+    private static Method resolveCraftUnwrap() {
+        try {
+            Method method = org.bukkit.craftbukkit.inventory.CraftItemStack.class
+                    .getMethod("unwrap", org.bukkit.inventory.ItemStack.class);
+            if (Modifier.isStatic(method.getModifiers())
+                    && net.minecraft.world.item.ItemStack.class.isAssignableFrom(method.getReturnType())) {
+                return method;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
 
     private final JavaPlugin plugin;
     private final MtvChannelService channelService;
@@ -186,12 +202,25 @@ public class MtvPlayerManager {
         if (stack == null || stack.getType().isAir()) {
             return null;
         }
-        var nmsStack = org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(stack);
+        net.minecraft.world.item.ItemStack nmsStack = unwrapOrCopy(stack);
+        if (nmsStack == null || nmsStack.isEmpty()) {
+            return null;
+        }
         var customData = nmsStack.get(DataComponents.CUSTOM_DATA);
         if (customData == null || customData.isEmpty()) {
             return null;
         }
         return customData.copyTag();
+    }
+
+    private static net.minecraft.world.item.ItemStack unwrapOrCopy(org.bukkit.inventory.ItemStack stack) {
+        if (CRAFT_UNWRAP_METHOD != null) {
+            try {
+                return (net.minecraft.world.item.ItemStack) CRAFT_UNWRAP_METHOD.invoke(null, stack);
+            } catch (Throwable ignored) {
+            }
+        }
+        return org.bukkit.craftbukkit.inventory.CraftItemStack.asNMSCopy(stack);
     }
 
     private static int countScreenType(ListTag list, int upTo) {
@@ -217,12 +246,16 @@ public class MtvPlayerManager {
     }
 
     public void createPlayerAsync(Location location, String name, Player creator, Consumer<ManagedMtvPlayer> done) {
-        if (location.getWorld() == null) {
+        if (location.getWorld() == null || !plugin.isEnabled()) {
             done.accept(null);
             return;
         }
         var snapLoc = snapPlacementLocation(location);
         plugin.getServer().getRegionScheduler().execute(plugin, snapLoc, () -> {
+            if (!plugin.isEnabled()) {
+                done.accept(null);
+                return;
+            }
             ItemDisplay itemDisplay = spawnItemDisplay(snapLoc);
             var player = ManagedMtvPlayer.create(itemDisplay.getUniqueId(), name, snapLoc);
             if (creator != null) {
@@ -578,77 +611,108 @@ public class MtvPlayerManager {
     }
 
     public void snapEntityPosition(UUID uuid, Consumer<Boolean> done) {
+        if (!plugin.isEnabled()) {
+            done.accept(false);
+            return;
+        }
         Entity entity = Bukkit.getEntity(uuid);
         if (!(entity instanceof ItemDisplay display)) {
             done.accept(false);
             return;
         }
-        display.getScheduler().run(plugin, task -> {
+        var scheduled = display.getScheduler().run(plugin, task -> {
             var loc = display.getLocation();
             loc.setX(Math.round(loc.getX()));
             loc.setY(Math.round(loc.getY()));
             loc.setZ(Math.round(loc.getZ()));
-            display.teleportAsync(loc).thenRun(() -> {
-                var player = readFromEntity(display);
-                applyEntityState(display, player);
-                done.accept(true);
-            });
+            teleportDisplayAndReapply(display, loc, done);
         }, () -> done.accept(false));
+        if (scheduled == null) {
+            done.accept(false);
+        }
     }
 
     public void teleportToPlayer(UUID uuid, Player player, Consumer<Boolean> done) {
-        if (player == null) {
+        if (player == null || !plugin.isEnabled()) {
             done.accept(Boolean.FALSE);
             return;
         }
-        player.getScheduler().run(plugin, task -> {
-            var target = player.getLocation();
+        var scheduled = player.getScheduler().run(plugin, task -> {
+            var target = player.getLocation().clone();
             Entity entity = Bukkit.getEntity(uuid);
             if (!(entity instanceof ItemDisplay display)) {
                 done.accept(false);
                 return;
             }
-            display.teleportAsync(target).thenRun(() -> {
-                var snap = readFromEntity(display);
-                applyEntityState(display, snap);
-                done.accept(true);
-            });
+            var displayTask = display.getScheduler().run(plugin, dt ->
+                    teleportDisplayAndReapply(display, target, done), () -> done.accept(false));
+            if (displayTask == null) {
+                done.accept(false);
+            }
         }, () -> done.accept(Boolean.FALSE));
+        if (scheduled == null) {
+            done.accept(Boolean.FALSE);
+        }
     }
 
     public void moveEntity(UUID uuid, double dx, double dy, double dz, Consumer<Boolean> done) {
+        if (!plugin.isEnabled()) {
+            done.accept(false);
+            return;
+        }
         Entity entity = Bukkit.getEntity(uuid);
         if (!(entity instanceof ItemDisplay display)) {
             done.accept(false);
             return;
         }
-        display.getScheduler().run(plugin, task -> {
+        var scheduled = display.getScheduler().run(plugin, task -> {
             var loc = display.getLocation();
             loc.add(dx, dy, dz);
-            display.teleportAsync(loc).thenRun(() -> {
-                var player = readFromEntity(display);
-                applyEntityState(display, player);
-                done.accept(true);
-            });
+            teleportDisplayAndReapply(display, loc, done);
         }, () -> done.accept(false));
+        if (scheduled == null) {
+            done.accept(false);
+        }
     }
 
     public void setEntityRotation(UUID uuid, float yaw, float pitch, Consumer<Boolean> done) {
+        if (!plugin.isEnabled()) {
+            done.accept(false);
+            return;
+        }
         Entity entity = Bukkit.getEntity(uuid);
         if (!(entity instanceof ItemDisplay display)) {
             done.accept(false);
             return;
         }
-        display.getScheduler().run(plugin, task -> {
+        var scheduled = display.getScheduler().run(plugin, task -> {
             var loc = display.getLocation();
             loc.setYaw(yaw);
             loc.setPitch(pitch);
-            display.teleportAsync(loc).thenRun(() -> {
+            teleportDisplayAndReapply(display, loc, done);
+        }, () -> done.accept(false));
+        if (scheduled == null) {
+            done.accept(false);
+        }
+    }
+
+    private void teleportDisplayAndReapply(ItemDisplay display, Location target, Consumer<Boolean> done) {
+        display.teleportAsync(target).whenComplete((success, error) -> {
+            if (error != null || !Boolean.TRUE.equals(success) || !plugin.isEnabled()) {
+                done.accept(false);
+                return;
+            }
+            // Always hop back onto the display's own region thread after teleportAsync
+            // so Folia region ownership is respected even across region boundaries.
+            var postTask = display.getScheduler().run(plugin, t -> {
                 var player = readFromEntity(display);
                 applyEntityState(display, player);
                 done.accept(true);
-            });
-        }, () -> done.accept(false));
+            }, () -> done.accept(false));
+            if (postTask == null) {
+                done.accept(false);
+            }
+        });
     }
 
     public boolean isManagedItemDisplay(Entity entity) {
@@ -735,16 +799,23 @@ public class MtvPlayerManager {
     }
 
     private <T> void withDisplay(UUID uuid, Function<ItemDisplay, T> action, Consumer<T> done) {
+        if (!plugin.isEnabled() || uuid == null) {
+            done.accept(null);
+            return;
+        }
         Entity entity = Bukkit.getEntity(uuid);
         if (!(entity instanceof ItemDisplay display)) {
             done.accept(null);
             return;
         }
-        display.getScheduler().run(plugin, task -> done.accept(action.apply(display)), () -> done.accept(null));
+        var scheduled = display.getScheduler().run(plugin, task -> done.accept(action.apply(display)), () -> done.accept(null));
+        if (scheduled == null) {
+            done.accept(null);
+        }
     }
 
     private void runOnPlayer(Player player, Runnable action) {
-        if (player == null || action == null) {
+        if (player == null || action == null || !plugin.isEnabled()) {
             return;
         }
         player.getScheduler().run(plugin, task -> action.run(), null);

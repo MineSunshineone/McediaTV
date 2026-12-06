@@ -60,20 +60,44 @@ public final class AudienceSessionManager {
         var sessions = sessionsByChannel.computeIfAbsent(channelId, key -> new ConcurrentHashMap<>());
         var session = sessions.computeIfAbsent(playerUuid, key -> new AudienceSession(playerUuid, channelId, nowMs));
         long nextDurationMs = Math.max(0L, durationMs);
-        boolean stateChanged = session.getLastRevision() != revision
-                || session.isLoaded() != loaded
-                || session.isCompleted() != completed
-                || session.isError() != error
-                || session.isSuspended() != suspended;
-        boolean durationChanged = session.getDurationMs() != nextDurationMs;
-        session.setLastHeartbeatAtMs(nowMs);
-        session.setLastRevision(revision);
-        session.setLoaded(loaded);
-        session.setCompleted(completed);
-        session.setError(error);
-        session.setSuspended(suspended);
-        session.setDurationMs(nextDurationMs);
-        return new AudienceTouch(stateChanged || durationChanged, durationChanged);
+        synchronized (session) {
+            boolean stateChanged = session.getLastRevision() != revision
+                    || session.isLoaded() != loaded
+                    || session.isCompleted() != completed
+                    || session.isError() != error
+                    || session.isSuspended() != suspended;
+            boolean durationChanged = session.getDurationMs() != nextDurationMs;
+            session.setLastHeartbeatAtMs(nowMs);
+            session.setLastRevision(revision);
+            session.setLoaded(loaded);
+            session.setCompleted(completed);
+            session.setError(error);
+            session.setSuspended(suspended);
+            session.setDurationMs(nextDurationMs);
+            return new AudienceTouch(stateChanged || durationChanged, durationChanged);
+        }
+    }
+
+    public List<UUID> getSubscriberIds(String channelId) {
+        var sessions = sessionsByChannel.get(channelId);
+        return sessions == null || sessions.isEmpty() ? List.of() : List.copyOf(sessions.keySet());
+    }
+
+    public List<String> getActiveChannelIds(long nowMs) {
+        if (sessionsByChannel.isEmpty()) {
+            return List.of();
+        }
+        var active = new ArrayList<String>();
+        for (var entry : sessionsByChannel.entrySet()) {
+            var sessions = entry.getValue();
+            for (var session : sessions.values()) {
+                if (nowMs - session.getLastHeartbeatAtMs() <= activeTimeoutMs) {
+                    active.add(entry.getKey());
+                    break;
+                }
+            }
+        }
+        return active;
     }
 
     public List<AudienceSession> getSessions(String channelId) {
@@ -82,13 +106,13 @@ public final class AudienceSessionManager {
     }
 
     public List<AudienceSession> getActiveSessions(String channelId, long nowMs) {
-        var sessions = getSessions(channelId);
-        if (sessions.isEmpty()) {
+        var sessions = sessionsByChannel.get(channelId);
+        if (sessions == null || sessions.isEmpty()) {
             return List.of();
         }
         var activeSessions = new ArrayList<AudienceSession>();
-        for (var session : sessions) {
-            if (isActive(session, nowMs)) {
+        for (var session : sessions.values()) {
+            if (nowMs - session.getLastHeartbeatAtMs() <= activeTimeoutMs) {
                 activeSessions.add(session);
             }
         }
@@ -96,8 +120,8 @@ public final class AudienceSessionManager {
     }
 
     public AudienceSummary summarize(String channelId, long revision, long nowMs) {
-        var sessions = getActiveSessions(channelId, nowMs);
-        if (sessions.isEmpty()) {
+        var sessions = sessionsByChannel.get(channelId);
+        if (sessions == null || sessions.isEmpty()) {
             return new AudienceSummary(0L, false, false, false);
         }
         long resolvedDurationMs = 0L;
@@ -106,24 +130,40 @@ public final class AudienceSessionManager {
         int loaded = 0;
         int completed = 0;
         int suspended = 0;
-        for (var session : sessions) {
-            if (session.isError()) {
+        for (var session : sessions.values()) {
+            long lastHeartbeat;
+            long sessionRevision;
+            boolean sessionError;
+            boolean sessionSuspended;
+            boolean sessionLoaded;
+            boolean sessionCompleted;
+            long sessionDurationMs;
+            synchronized (session) {
+                lastHeartbeat = session.getLastHeartbeatAtMs();
+                sessionRevision = session.getLastRevision();
+                sessionError = session.isError();
+                sessionSuspended = session.isSuspended();
+                sessionLoaded = session.isLoaded();
+                sessionCompleted = session.isCompleted();
+                sessionDurationMs = session.getDurationMs();
+            }
+            if (nowMs - lastHeartbeat > activeTimeoutMs) {
                 continue;
             }
-            if (session.getLastRevision() != revision) {
+            if (sessionError || sessionRevision != revision) {
                 continue;
             }
             observed++;
-            resolvedDurationMs = Math.max(resolvedDurationMs, session.getDurationMs());
-            if (session.isSuspended()) {
+            resolvedDurationMs = Math.max(resolvedDurationMs, sessionDurationMs);
+            if (sessionSuspended) {
                 suspended++;
                 continue;
             }
             matched++;
-            if (session.isLoaded()) {
+            if (sessionLoaded) {
                 loaded++;
             }
-            if (session.isCompleted()) {
+            if (sessionCompleted) {
                 completed++;
             }
         }
@@ -136,7 +176,21 @@ public final class AudienceSessionManager {
     }
 
     public int countAudience(String channelId) {
-        return getActiveSessions(channelId, System.currentTimeMillis()).size();
+        return countAudience(channelId, System.currentTimeMillis());
+    }
+
+    public int countAudience(String channelId, long nowMs) {
+        var sessions = sessionsByChannel.get(channelId);
+        if (sessions == null || sessions.isEmpty()) {
+            return 0;
+        }
+        int count = 0;
+        for (var session : sessions.values()) {
+            if (nowMs - session.getLastHeartbeatAtMs() <= activeTimeoutMs) {
+                count++;
+            }
+        }
+        return count;
     }
 
     public void unregisterClient(UUID playerUuid) {

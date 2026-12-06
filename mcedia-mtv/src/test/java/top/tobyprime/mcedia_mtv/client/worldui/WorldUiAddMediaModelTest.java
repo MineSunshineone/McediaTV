@@ -154,6 +154,25 @@ class WorldUiAddMediaModelTest {
         assertEquals("https://www.bilibili.com/bangumi/play/ep199", argument.urls().getLast());
     }
 
+    @Test
+    void cancelStopsPendingDebouncedResolution() {
+        var scheduler = new RecordingScheduler();
+        var resolveCount = new AtomicInteger();
+        var model = new WorldUiAddMediaModel(url -> {
+            resolveCount.incrementAndGet();
+            return CompletableFuture.completedFuture(new MtvMediaMetadata(url, "title", "", "", "", "", MtvMediaMetadata.Status.RESOLVED, ""));
+        }, scheduler);
+
+        model.setInput("https://example.test/cancelled");
+        assertTrue(model.resolving());
+        model.cancel();
+        scheduler.runScheduled();
+
+        assertFalse(model.resolving());
+        assertFalse(model.collectionResolving());
+        assertEquals(0, resolveCount.get());
+    }
+
     private static final class TestCollection implements MediaCollection {
         private final String title;
         private final List<MediaCollectionItem> items;

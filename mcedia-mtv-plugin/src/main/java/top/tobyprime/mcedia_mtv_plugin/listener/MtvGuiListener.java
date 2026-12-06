@@ -30,6 +30,7 @@ public class MtvGuiListener implements Listener {
             return;
         }
         event.setCancelled(true);
+        if (gui.isClosed()) return;
         if (!(event.getWhoClicked() instanceof Player player)) return;
         if (event.getCurrentItem() == null) return;
 
@@ -58,7 +59,14 @@ public class MtvGuiListener implements Listener {
         if (!gui.isMtvInventory(event.getView().getTopInventory())) {
             return;
         }
+        if (gui.isClosed() || !gui.getPlugin().isEnabled()) {
+            gui.clearPlayerState(player);
+            return;
+        }
         player.getScheduler().run(gui.getPlugin(), task -> {
+            if (gui.isClosed()) {
+                return;
+            }
             if (gui.isMtvInventory(player.getOpenInventory().getTopInventory())) {
                 return;
             }

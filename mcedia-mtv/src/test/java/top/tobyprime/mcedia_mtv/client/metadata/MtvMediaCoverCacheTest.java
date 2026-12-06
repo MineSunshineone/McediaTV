@@ -5,9 +5,13 @@ import org.junit.jupiter.api.Test;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class MtvMediaCoverCacheTest {
@@ -65,5 +69,40 @@ class MtvMediaCoverCacheTest {
         var cache = new MtvMediaCoverCache(2, DIRECT);
         var result = cache.loadAsync(" ").join();
         assertEquals(MtvMediaCover.Status.FAILED, result.status());
+    }
+
+    @Test
+    void clearCancelsQueuedCoverDownloadBeforeItStarts() {
+        var queued = new ArrayList<Runnable>();
+        var cache = new MtvMediaCoverCache(2, queued::add);
+
+        var future = cache.loadAsync("ftp://unsupported.example/cover.png");
+        cache.clear();
+        assertEquals(1, queued.size());
+        queued.getFirst().run();
+
+        var result = future.join();
+        assertEquals(MtvMediaCover.Status.FAILED, result.status());
+        assertEquals("cover request cancelled", result.errorReason());
+        assertNull(cache.cached("ftp://unsupported.example/cover.png"));
+    }
+
+    @Test
+    void rejectedExecutorDoesNotLeakInFlightEntry() {
+        var attempts = new AtomicInteger();
+        Executor rejectingOnce = task -> {
+            if (attempts.getAndIncrement() == 0) {
+                throw new RejectedExecutionException("executor stopped");
+            }
+            task.run();
+        };
+        var cache = new MtvMediaCoverCache(2, rejectingOnce);
+
+        var first = cache.loadAsync("ftp://unsupported.example/retry.png").join();
+        assertEquals(MtvMediaCover.Status.FAILED, first.status());
+
+        var second = cache.loadAsync("ftp://unsupported.example/retry.png").join();
+        assertEquals(MtvMediaCover.Status.FAILED, second.status());
+        assertEquals("cover scheme is unsupported", second.errorReason());
     }
 }

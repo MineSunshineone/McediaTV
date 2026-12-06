@@ -41,6 +41,22 @@ class PlaylistPageEncoderTest {
         assertThrows(IllegalArgumentException.class, () -> PlaylistPageEncoder.encodePage(state, 0));
     }
 
+    @Test
+    void encoderRespectsExactUtf8ByteBudgetForMultibyteUrls() {
+        var state = new ChannelRuntimeState("channel:中文", MtvChannelType.BROADCAST);
+        String multibyteUrl = "https://example.test/" + "视频".repeat(400);
+        for (int i = 0; i < 32; i++) {
+            state.getPlaylist().add(new ChannelPlaylistItem(multibyteUrl));
+        }
+
+        var page = PlaylistPageEncoder.encodePage(state, 0);
+        byte[] encoded = MtvChannelProtocol.encodePlaylistPage(page);
+
+        assertTrue(page.mediaUrls().size() > 0);
+        assertTrue(page.mediaUrls().size() < 32);
+        assertTrue(encoded.length <= MtvChannelProtocol.MAX_PLAYLIST_PAGE_BYTES);
+    }
+
     private static ChannelRuntimeState stateWithUrls(int count, int suffixLength) {
         var state = new ChannelRuntimeState("channel", MtvChannelType.SELF);
         for (int index = 0; index < count; index++) {

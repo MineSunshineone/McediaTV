@@ -86,7 +86,18 @@ public class PlayerMenuPage extends GuiPage {
                     "§7点击调整最大激活范围"));
 
             var owner = snapshot.getOwner();
-            String ownerName = owner == null ? "§7未知" : "§f" + Bukkit.getOfflinePlayer(owner).getName();
+            String ownerName;
+            if (owner == null) {
+                ownerName = "§7未知";
+            } else {
+                Player onlineOwner = Bukkit.getPlayer(owner);
+                String resolvedName = onlineOwner != null
+                        ? onlineOwner.getName()
+                        : Bukkit.getOfflinePlayer(owner).getName();
+                ownerName = resolvedName == null || resolvedName.isBlank()
+                        ? "§7" + owner.toString().substring(0, 8)
+                        : "§f" + resolvedName;
+            }
             inv.setItem(31, item(Material.PLAYER_HEAD,
                     "§b👤 拥有者: " + ownerName,
                     "§7创建者可修改播放权限、删除播放器",

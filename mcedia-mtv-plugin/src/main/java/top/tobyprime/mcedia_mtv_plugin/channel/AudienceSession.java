@@ -5,13 +5,13 @@ import java.util.UUID;
 public final class AudienceSession {
     private final UUID playerUuid;
     private final String channelId;
-    private long lastHeartbeatAtMs;
-    private long lastRevision;
-    private boolean loaded;
-    private boolean completed;
-    private boolean error;
-    private boolean suspended;
-    private long durationMs;
+    private volatile long lastHeartbeatAtMs;
+    private volatile long lastRevision;
+    private volatile boolean loaded;
+    private volatile boolean completed;
+    private volatile boolean error;
+    private volatile boolean suspended;
+    private volatile long durationMs;
 
     public AudienceSession(UUID playerUuid, String channelId, long nowMs) {
         this.playerUuid = playerUuid;

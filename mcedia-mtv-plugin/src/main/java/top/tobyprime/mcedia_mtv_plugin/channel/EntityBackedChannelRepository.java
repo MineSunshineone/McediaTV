@@ -164,6 +164,7 @@ final class FileSystemChannelRepository implements ChannelRepository {
         root.addProperty("discoverable", state.isDiscoverable());
         root.addProperty("publicControl", state.isPublicControl());
         root.addProperty("createdAtMs", state.getCreatedAtMs());
+        root.addProperty("updatedAtMs", state.getUpdatedAtMs());
 
         var playState = new JsonObject();
         playState.addProperty("mediaUrl", state.getPlayState().getMediaUrl());
@@ -205,6 +206,7 @@ final class FileSystemChannelRepository implements ChannelRepository {
         state.setDiscoverable(getBoolean(root, "discoverable", false));
         state.setPublicControl(getBoolean(root, "publicControl", true));
         state.setCreatedAtMs(getLong(root, "createdAtMs", System.currentTimeMillis()));
+        state.setUpdatedAtMs(getLong(root, "updatedAtMs", state.getCreatedAtMs()));
 
         var playState = getObject(root, "playState");
         if (playState != null) {

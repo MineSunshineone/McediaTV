@@ -78,6 +78,10 @@ public final class ClientChannelPlaybackManager {
     }
 
     public void detach(String channelId) {
+        detach(channelId, true);
+    }
+
+    public void detach(String channelId, boolean notifyServer) {
         if (channelId == null || channelId.isBlank()) {
             return;
         }
@@ -89,9 +93,23 @@ public final class ClientChannelPlaybackManager {
         session.detach();
         LOGGER.info("Detached MTV channel session: channel={}, unused={}", channelId, session.isUnused());
         if (session.isUnused()) {
-            MtvChannelUnsubscribeSender.send(new MtvChannelSubscriptionRequest(channelId));
+            if (notifyServer) {
+                MtvChannelUnsubscribeSender.send(new MtvChannelSubscriptionRequest(channelId));
+            }
             session.destroy();
-            sessions.remove(channelId);
+            sessions.remove(channelId, session);
+        }
+    }
+
+    /** Destroys a suspended session left behind by power-off without decrementing other active consumers. */
+    public void destroyIfUnused(String channelId) {
+        if (channelId == null || channelId.isBlank()) {
+            return;
+        }
+        var session = sessions.get(channelId);
+        if (session != null && session.isUnused()) {
+            session.destroy();
+            sessions.remove(channelId, session);
         }
     }
 

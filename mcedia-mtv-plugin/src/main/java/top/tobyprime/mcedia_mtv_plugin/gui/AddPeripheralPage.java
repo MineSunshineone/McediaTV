@@ -46,10 +46,12 @@ public class AddPeripheralPage extends GuiPage {
             }
             if (slot == 20) {
                 context.manager().addScreen(uuid, screen ->
-                        context.navigateTo(player, MtvGui.GuiType.PERIPHERAL_LIST, uuid));
+                        context.runOnPlayer(player, () ->
+                                context.navigateTo(player, MtvGui.GuiType.PERIPHERAL_LIST, uuid)));
             } else if (slot == 24) {
                 context.manager().addSpeaker(uuid, speaker ->
-                        context.navigateTo(player, MtvGui.GuiType.PERIPHERAL_LIST, uuid));
+                        context.runOnPlayer(player, () ->
+                                context.navigateTo(player, MtvGui.GuiType.PERIPHERAL_LIST, uuid)));
             }
         });
         return true;

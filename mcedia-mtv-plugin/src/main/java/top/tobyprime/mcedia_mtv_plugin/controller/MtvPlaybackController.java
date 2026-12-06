@@ -1,6 +1,6 @@
 package top.tobyprime.mcedia_mtv_plugin.controller;
 
-import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
 import top.tobyprime.mcedia_mtv_plugin.channel.MtvChannelService;
 import top.tobyprime.mcedia_mtv_plugin.manager.MtvPlayerManager;
 
@@ -85,12 +85,15 @@ public final class MtvPlaybackController {
         updatePlayback(uuid, channelId -> channelService.cyclePlayOrderMode(channelId), done);
     }
 
-    public void clearPlaylist(UUID uuid, Consumer<Boolean> done) {
-        var bukkitPlayer = Bukkit.getPlayer(uuid);
-        manager.withManagedPlayer(uuid, player -> {
+    public void clearPlaylist(UUID entityUuid, Player actor, Consumer<Boolean> done) {
+        manager.withManagedPlayer(entityUuid, player -> {
             var binding = channelService.resolveBinding(player);
-            return channelService.clearPlaylist(bukkitPlayer, binding.channelId());
+            return channelService.clearPlaylist(actor, binding.channelId());
         }, result -> done.accept(Boolean.TRUE.equals(result)));
+    }
+
+    public void clearPlaylist(UUID entityUuid, Consumer<Boolean> done) {
+        clearPlaylist(entityUuid, null, done);
     }
 
     public void canControlPlayback(UUID entityUuid, org.bukkit.entity.Player player, Consumer<Boolean> done) {

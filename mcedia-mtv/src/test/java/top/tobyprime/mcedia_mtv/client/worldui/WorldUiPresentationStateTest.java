@@ -117,6 +117,27 @@ class WorldUiPresentationStateTest {
         assertEquals(14, state.playlistStart());
     }
 
+    @Test
+    void hasAnyVisibleTargetAndExpandedTargetTrackLifecycle() {
+        var state = new WorldUiPresentationState();
+        var target = target();
+
+        assertFalse(state.hasAnyVisibleTarget());
+        assertEquals(null, state.expandedTarget());
+
+        state.update(target, 0.98F, 0.98F);
+        assertTrue(state.hasAnyVisibleTarget());
+
+        state.expand(target);
+        assertEquals(target, state.expandedTarget());
+        assertTrue(state.hasAnyVisibleTarget());
+
+        state.collapse();
+        state.clearHover();
+        assertEquals(null, state.expandedTarget());
+        assertFalse(state.hasAnyVisibleTarget());
+    }
+
     private static WorldUiInteractionState.Target target() {
         return new WorldUiInteractionState.Target(UUID.randomUUID(), "screen_0", "self:test", 4L);
     }

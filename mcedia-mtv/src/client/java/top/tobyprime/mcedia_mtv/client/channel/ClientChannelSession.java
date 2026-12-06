@@ -1,6 +1,7 @@
 package top.tobyprime.mcedia_mtv.client.channel;
 
 import net.minecraft.client.Minecraft;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import top.tobyprime.mcedia.api.config.DecoderConfiguration;
@@ -9,24 +10,32 @@ import top.tobyprime.mcedia.player.core.SingleMediaPlayer;
 import top.tobyprime.mcedia_core.client.player.MediaPlayerHostManager;
 import top.tobyprime.mcedia_core.client.player.PlayerHost;
 
+import java.lang.reflect.Method;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicLong;
+
 public final class ClientChannelSession {
     private static final Logger LOGGER = LoggerFactory.getLogger(ClientChannelSession.class);
     private static final long PERIODIC_SYNC_THRESHOLD_US = 3_000_000L;
     private static final long FORCED_SYNC_THRESHOLD_US = 1_000_000L;
     private static final long HEARTBEAT_INTERVAL_MS = 5_000L;
+    private static final @Nullable Method IS_DECODER_SUSPENDED_METHOD = resolveIsDecoderSuspendedMethod();
 
     private final String channelId;
     private final PlayerHost host;
-    private ClientChannelPlaybackSnapshot snapshot = ClientChannelPlaybackSnapshot.EMPTY;
-    private String playingUrl;
+    private final AtomicLong loadGeneration = new AtomicLong();
+    private volatile ClientChannelPlaybackSnapshot snapshot = ClientChannelPlaybackSnapshot.EMPTY;
+    private @Nullable String playingUrl;
     private double lastAppliedSpeed = Double.NaN;
     private int attachments;
+    private boolean hasSentHeartbeat;
     private long lastHeartbeatAtMs;
-    private boolean loadingMedia;
-    private boolean errorMedia;
-    private boolean forceResyncRequested;
+    private volatile boolean loadingMedia;
+    private volatile boolean errorMedia;
+    private volatile boolean forceResyncRequested;
     private boolean lastDecoderSuspended;
-    private long failedResolverStateRevision = -1L;
+    private volatile long failedResolverStateRevision = -1L;
 
     public ClientChannelSession(String channelId) {
         this.channelId = channelId;
@@ -65,14 +74,17 @@ public final class ClientChannelSession {
         if (snapshot == null) {
             return;
         }
-        if (this.snapshot.revision() != snapshot.revision()
-                || !this.snapshot.mediaUrl().equals(snapshot.mediaUrl())
-                || this.snapshot.paused() != snapshot.paused()
-                || this.snapshot.audienceSuspended() != snapshot.audienceSuspended()
-                || Double.compare(this.snapshot.speed(), snapshot.speed()) != 0) {
+        var current = this.snapshot;
+        if (current.revision() != snapshot.revision()
+                || !current.mediaUrl().equals(snapshot.mediaUrl())
+                || current.paused() != snapshot.paused()
+                || current.audienceSuspended() != snapshot.audienceSuspended()
+                || Double.compare(current.speed(), snapshot.speed()) != 0) {
             forceResyncRequested = true;
         }
-        forceResyncRequested = forceResyncRequested || forceResync;
+        if (forceResync) {
+            forceResyncRequested = true;
+        }
         this.snapshot = snapshot;
     }
 
@@ -81,21 +93,23 @@ public final class ClientChannelSession {
             stopMediaIfIdle();
             return;
         }
-        long now = System.currentTimeMillis();
-        if (!snapshot.hasMedia()) {
+        long now = currentMonotonicMs();
+        var currentSnapshot = this.snapshot;
+        if (!currentSnapshot.hasMedia()) {
             stopMediaIfIdle();
-            if (now - lastHeartbeatAtMs >= HEARTBEAT_INTERVAL_MS) {
-                sendHeartbeat(snapshot, now);
+            if (!hasSentHeartbeat || now - lastHeartbeatAtMs >= HEARTBEAT_INTERVAL_MS) {
+                sendHeartbeat(currentSnapshot, now);
             }
             return;
         }
-        applySnapshot(snapshot);
-        if (now - lastHeartbeatAtMs >= HEARTBEAT_INTERVAL_MS) {
-            sendHeartbeat(snapshot, now);
+        applySnapshot(currentSnapshot);
+        if (!hasSentHeartbeat || now - lastHeartbeatAtMs >= HEARTBEAT_INTERVAL_MS) {
+            sendHeartbeat(currentSnapshot, now);
         }
     }
 
     public void suspend() {
+        loadGeneration.incrementAndGet();
         snapshot = ClientChannelPlaybackSnapshot.EMPTY;
         playingUrl = null;
         loadingMedia = false;
@@ -103,6 +117,7 @@ public final class ClientChannelSession {
         forceResyncRequested = false;
         lastDecoderSuspended = false;
         lastAppliedSpeed = Double.NaN;
+        hasSentHeartbeat = false;
         lastHeartbeatAtMs = 0L;
         failedResolverStateRevision = -1L;
         stopMedia();
@@ -112,14 +127,17 @@ public final class ClientChannelSession {
         LOGGER.info("Destroying MTV channel session: channel={}, attachments={}, hasMedia={}",
                 channelId, attachments, snapshot.hasMedia());
         suspend();
+        // Detach/close peripherals before marking host for destroy so renderers never hit a closing host.
+        host.clearPeripherals();
         MediaPlayerHostManager.get().requestDestroy(host);
     }
 
     private void stopMediaIfIdle() {
-        if (playingUrl == null) {
+        if (playingUrl == null && !loadingMedia) {
             return;
         }
         LOGGER.debug("Stop MTV media because channel has no active snapshot: channel={}, playingUrl={}", channelId, playingUrl);
+        loadGeneration.incrementAndGet();
         playingUrl = null;
         loadingMedia = false;
         errorMedia = false;
@@ -175,42 +193,75 @@ public final class ClientChannelSession {
         }
     }
 
-    private void loadMediaFromChannel(ClientChannelPlaybackSnapshot snapshot) {
+    private void loadMediaFromChannel(ClientChannelPlaybackSnapshot requestedSnapshot) {
         var player = host.getPlayer();
         if (!(player instanceof SingleMediaPlayer singlePlayer)) {
-            LOGGER.warn("Host player is not SingleMediaPlayer for channel={}", snapshot.channelId());
+            LOGGER.warn("Host player is not SingleMediaPlayer for channel={}", requestedSnapshot.channelId());
+            loadingMedia = false;
             return;
         }
+        long generation = loadGeneration.incrementAndGet();
         long resolverStateRevision = MediaResolvers.getStateRevision();
+        String requestedUrl = requestedSnapshot.mediaUrl();
         try {
-            singlePlayer.playAsync(() -> MediaResolvers.resolve(snapshot.mediaUrl()))
-                    .thenAccept(mediaPlay -> {
-                        loadingMedia = false;
-                        errorMedia = false;
-                        failedResolverStateRevision = -1L;
-                        long target = computeTargetPositionUs(snapshot);
-                        var duration = mediaPlay.getDuration();
-                        long seekTarget = duration > 0 ? Math.min(target, duration) : target;
-                        singlePlayer.seekAsync(seekTarget);
-                        singlePlayer.setSpeed(snapshot.speed());
-                        singlePlayer.setPaused(snapshot.paused());
-                        sendHeartbeat(snapshot, System.currentTimeMillis());
-                    })
-                    .exceptionally(throwable -> {
-                        loadingMedia = false;
-                        errorMedia = true;
-                        failedResolverStateRevision = resolverStateRevision;
-                        LOGGER.error("Failed to load media from channel: {}", snapshot.mediaUrl(), throwable);
-                        sendHeartbeat(snapshot, System.currentTimeMillis());
-                        return null;
+            singlePlayer.playAsync(() -> MediaResolvers.resolve(requestedUrl))
+                    .whenComplete((mediaPlay, throwable) -> {
+                        if (loadGeneration.get() != generation) {
+                            return;
+                        }
+                        if (throwable != null && isCancellation(throwable)) {
+                            return;
+                        }
+                        Runnable finishOnClientThread = () -> {
+                            if (loadGeneration.get() != generation) {
+                                return;
+                            }
+                            var latestSnapshot = this.snapshot;
+                            var activeSnapshot = requestedUrl.equals(latestSnapshot.mediaUrl())
+                                    ? latestSnapshot : requestedSnapshot;
+                            if (throwable == null && mediaPlay != null) {
+                                loadingMedia = false;
+                                errorMedia = false;
+                                failedResolverStateRevision = -1L;
+                                long target = computeTargetPositionUs(activeSnapshot);
+                                var duration = mediaPlay.getDuration();
+                                long seekTarget = duration > 0 ? Math.min(target, duration) : target;
+                                singlePlayer.seekAsync(seekTarget);
+                                singlePlayer.setSpeed(activeSnapshot.speed());
+                                singlePlayer.setPaused(activeSnapshot.paused());
+                                lastAppliedSpeed = activeSnapshot.speed();
+                                sendHeartbeat(activeSnapshot, currentMonotonicMs());
+                            } else {
+                                loadingMedia = false;
+                                errorMedia = true;
+                                failedResolverStateRevision = resolverStateRevision;
+                                LOGGER.error("Failed to load media from channel: {}", requestedUrl, throwable);
+                                sendHeartbeat(activeSnapshot, currentMonotonicMs());
+                            }
+                        };
+                        var mc = Minecraft.getInstance();
+                        if (mc != null) {
+                            mc.execute(finishOnClientThread);
+                        }
                     });
         } catch (Exception e) {
+            if (loadGeneration.get() != generation) {
+                return;
+            }
             loadingMedia = false;
             errorMedia = true;
             failedResolverStateRevision = resolverStateRevision;
-            LOGGER.error("Failed to start media load from channel: {}", snapshot.mediaUrl(), e);
-            sendHeartbeat(snapshot, System.currentTimeMillis());
+            LOGGER.error("Failed to start media load from channel: {}", requestedUrl, e);
+            sendHeartbeat(requestedSnapshot, currentMonotonicMs());
         }
+    }
+
+    private static boolean isCancellation(Throwable throwable) {
+        Throwable cursor = throwable;
+        while (cursor instanceof CompletionException && cursor.getCause() != null) {
+            cursor = cursor.getCause();
+        }
+        return cursor instanceof CancellationException;
     }
 
     private long computeTargetPositionUs(ClientChannelPlaybackSnapshot snapshot) {
@@ -227,6 +278,7 @@ public final class ClientChannelSession {
 
     private void sendHeartbeat(ClientChannelPlaybackSnapshot snapshot, long nowMs) {
         reportPlayback(snapshot);
+        hasSentHeartbeat = true;
         lastHeartbeatAtMs = nowMs;
     }
 
@@ -236,7 +288,7 @@ public final class ClientChannelSession {
             return;
         }
         var mc = Minecraft.getInstance();
-        if (mc.player == null) {
+        if (mc == null || mc.player == null) {
             return;
         }
         var media = singlePlayer.getMedia();
@@ -280,9 +332,20 @@ public final class ClientChannelSession {
         }
     }
 
-    private boolean isDecoderSuspended(SingleMediaPlayer singlePlayer) {
+    private static @Nullable Method resolveIsDecoderSuspendedMethod() {
         try {
-            Object result = singlePlayer.getClass().getMethod("isDecoderSuspended").invoke(singlePlayer);
+            return SingleMediaPlayer.class.getMethod("isDecoderSuspended");
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    private boolean isDecoderSuspended(SingleMediaPlayer singlePlayer) {
+        if (IS_DECODER_SUSPENDED_METHOD == null) {
+            return false;
+        }
+        try {
+            Object result = IS_DECODER_SUSPENDED_METHOD.invoke(singlePlayer);
             return result instanceof Boolean value && value;
         } catch (ReflectiveOperationException ignored) {
             return false;

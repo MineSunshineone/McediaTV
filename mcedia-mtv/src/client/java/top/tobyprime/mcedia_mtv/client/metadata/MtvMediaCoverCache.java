@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -24,7 +25,7 @@ public final class MtvMediaCoverCache {
      *  keeps the re-encoded PNG and the uploaded texture small. */
     private static final int MAX_DIMENSION = 1024;
     private static final int MAX_CONCURRENT = 2;
-    private static final Executor DEFAULT_EXECUTOR = Executors.newFixedThreadPool(MAX_CONCURRENT, runnable -> {
+    private static final ExecutorService DEFAULT_EXECUTOR = Executors.newFixedThreadPool(MAX_CONCURRENT, runnable -> {
         var thread = new Thread(runnable, "mtv-cover-loader");
         thread.setDaemon(true);
         return thread;
@@ -36,6 +37,7 @@ public final class MtvMediaCoverCache {
     private final Object lock = new Object();
     private final LinkedHashMap<String, MtvMediaCover> entries = new LinkedHashMap<>(16, .75F, true);
     private final Map<String, CompletableFuture<MtvMediaCover>> inFlight = new LinkedHashMap<>();
+    private long generation;
 
     public MtvMediaCoverCache(int capacity, Executor executor) {
         if (capacity <= 0) throw new IllegalArgumentException("cover cache capacity must be positive");
@@ -47,9 +49,17 @@ public final class MtvMediaCoverCache {
         return INSTANCE;
     }
 
+    /** Stops the shared daemon cover loader pool on client shutdown. */
+    public static void shutdown() {
+        INSTANCE.clear();
+        DEFAULT_EXECUTOR.shutdownNow();
+    }
+
     public CompletableFuture<MtvMediaCover> loadAsync(String rawUrl) {
         String url = normalize(rawUrl);
         if (url.isBlank()) return CompletableFuture.completedFuture(MtvMediaCover.failed(url, "cover URL is blank"));
+        CompletableFuture<MtvMediaCover> future;
+        long taskGeneration;
         synchronized (lock) {
             var cached = entries.get(url);
             if (cached != null) return CompletableFuture.completedFuture(cached);
@@ -58,31 +68,51 @@ public final class MtvMediaCoverCache {
             // The fixed-size executor already queues excess work; do NOT reject here.
             // A rejected cover would never be retried (metadata resolution caches the
             // result), leaving the world UI permanently without that thumbnail.
-            var future = new CompletableFuture<MtvMediaCover>();
+            future = new CompletableFuture<>();
+            taskGeneration = generation;
             inFlight.put(url, future);
+        }
+
+        try {
             executor.execute(() -> {
                 MtvMediaCover result;
-                try { result = download(url); }
-                catch (Exception e) { result = MtvMediaCover.failed(url, message(e)); }
-                if (result.status() == MtvMediaCover.Status.RESOLVED) {
-                    LOGGER.debug("MTV cover downloaded: url={}, bytes={}, size={}x{}",
-                            url, result.bytes().length, result.width(), result.height());
+                boolean staleBeforeStart;
+                synchronized (lock) {
+                    staleBeforeStart = generation != taskGeneration;
+                }
+                if (staleBeforeStart) {
+                    result = MtvMediaCover.failed(url, "cover request cancelled");
                 } else {
-                    LOGGER.info("MTV cover download failed: url={}, reason={}", url, result.errorReason());
+                    try { result = download(url); }
+                    catch (Exception e) { result = MtvMediaCover.failed(url, message(e)); }
+                    if (result.status() == MtvMediaCover.Status.RESOLVED) {
+                        LOGGER.debug("MTV cover downloaded: url={}, bytes={}, size={}x{}",
+                                url, result.bytes().length, result.width(), result.height());
+                    } else {
+                        LOGGER.info("MTV cover download failed: url={}, reason={}", url, result.errorReason());
+                    }
                 }
                 synchronized (lock) {
-                    inFlight.remove(url);
-                    entries.put(url, result);
-                    while (entries.size() > capacity) entries.remove(entries.keySet().iterator().next());
+                    inFlight.remove(url, future);
+                    if (generation == taskGeneration) {
+                        entries.put(url, result);
+                        while (entries.size() > capacity) entries.remove(entries.keySet().iterator().next());
+                    }
                 }
                 future.complete(result);
             });
-            return future;
+        } catch (RuntimeException rejected) {
+            synchronized (lock) {
+                inFlight.remove(url, future);
+            }
+            future.complete(MtvMediaCover.failed(url, message(rejected)));
         }
+        return future;
     }
 
     public MtvMediaCover cached(String rawUrl) {
         String url = normalize(rawUrl);
+        if (url.isEmpty()) return null;
         synchronized (lock) { return entries.get(url); }
     }
 
@@ -94,7 +124,11 @@ public final class MtvMediaCoverCache {
     }
 
     public void clear() {
-        synchronized (lock) { entries.clear(); inFlight.clear(); }
+        synchronized (lock) {
+            generation++;
+            entries.clear();
+            inFlight.clear();
+        }
     }
 
     static MtvMediaCover decode(String url, byte[] bytes) throws Exception {
@@ -143,12 +177,14 @@ public final class MtvMediaCoverCache {
         connection.setRequestProperty("User-Agent", "Mozilla/5.0");
         connection.setRequestProperty("Accept", "image/*");
         try {
-            if (connection.getResponseCode() < 200 || connection.getResponseCode() >= 300) {
-                throw new IllegalArgumentException("cover HTTP status " + connection.getResponseCode());
+            int responseCode = connection.getResponseCode();
+            if (responseCode < 200 || responseCode >= 300) {
+                throw new IllegalArgumentException("cover HTTP status " + responseCode);
             }
             long length = connection.getContentLengthLong();
             if (length > MAX_BYTES) throw new IllegalArgumentException("cover response exceeds byte limit");
-            try (InputStream input = connection.getInputStream(); var output = new ByteArrayOutputStream((int) Math.max(0, Math.min(MAX_BYTES, length)))) {
+            int initialCapacity = length > 0 ? (int) Math.min(MAX_BYTES, length) : 8192;
+            try (InputStream input = connection.getInputStream(); var output = new ByteArrayOutputStream(initialCapacity)) {
                 byte[] buffer = new byte[8192];
                 int total = 0, read;
                 while ((read = input.read(buffer)) != -1) {

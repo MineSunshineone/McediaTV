@@ -38,10 +38,7 @@ public class MtvPlayerSelector {
     private void scanNearby(Player player, double range, Consumer<List<ManagedMtvPlayer>> done) {
         double rangeSq = range * range;
         var origin = player.getLocation();
-        var candidates = player.getNearbyEntities(range, range, range).stream()
-                .filter(ItemDisplay.class::isInstance)
-                .map(ItemDisplay.class::cast)
-                .toList();
+        var candidates = collectItemDisplays(player, range);
 
         if (candidates.isEmpty()) {
             done.accept(List.of());
@@ -52,7 +49,11 @@ public class MtvPlayerSelector {
         var remaining = new AtomicInteger(candidates.size());
 
         for (var display : candidates) {
-            display.getScheduler().run(plugin, task -> {
+            if (!plugin.isEnabled()) {
+                onNearbySnapshotDone(player, origin, result, remaining, done);
+                continue;
+            }
+            var scheduled = display.getScheduler().run(plugin, task -> {
                 if (manager.isManagedItemDisplay(display)) {
                     var snapshot = manager.readFromEntity(display);
                     if (sameWorld(origin, snapshot) && distanceSquared(origin, snapshot) <= rangeSq) {
@@ -61,16 +62,16 @@ public class MtvPlayerSelector {
                 }
                 onNearbySnapshotDone(player, origin, result, remaining, done);
             }, () -> onNearbySnapshotDone(player, origin, result, remaining, done));
+            if (scheduled == null) {
+                onNearbySnapshotDone(player, origin, result, remaining, done);
+            }
         }
     }
 
     private void scanNearbyChannel(Player player, String channelId, double range, Consumer<ManagedMtvPlayer> done) {
         double rangeSq = range * range;
         var origin = player.getLocation();
-        var candidates = player.getNearbyEntities(range, range, range).stream()
-                .filter(ItemDisplay.class::isInstance)
-                .map(ItemDisplay.class::cast)
-                .toList();
+        var candidates = collectItemDisplays(player, range);
 
         if (candidates.isEmpty()) {
             done.accept(null);
@@ -81,7 +82,11 @@ public class MtvPlayerSelector {
         var remaining = new AtomicInteger(candidates.size());
 
         for (var display : candidates) {
-            display.getScheduler().run(plugin, task -> {
+            if (!plugin.isEnabled()) {
+                onNearbyChannelDone(player, origin, result, remaining, done);
+                continue;
+            }
+            var scheduled = display.getScheduler().run(plugin, task -> {
                 if (manager.isManagedItemDisplay(display)) {
                     var snapshot = manager.readFromEntity(display);
                     if (sameWorld(origin, snapshot)
@@ -92,7 +97,21 @@ public class MtvPlayerSelector {
                 }
                 onNearbyChannelDone(player, origin, result, remaining, done);
             }, () -> onNearbyChannelDone(player, origin, result, remaining, done));
+            if (scheduled == null) {
+                onNearbyChannelDone(player, origin, result, remaining, done);
+            }
         }
+    }
+
+    private static List<ItemDisplay> collectItemDisplays(Player player, double range) {
+        var nearby = player.getNearbyEntities(range, range, range);
+        var displays = new ArrayList<ItemDisplay>();
+        for (var entity : nearby) {
+            if (entity instanceof ItemDisplay display) {
+                displays.add(display);
+            }
+        }
+        return displays;
     }
 
     private void onNearbySnapshotDone(Player player,
@@ -124,10 +143,15 @@ public class MtvPlayerSelector {
     }
 
     private void runOnPlayer(Player player, Runnable action) {
-        if (player == null || action == null) {
+        if (player == null || action == null || !plugin.isEnabled()) {
             return;
         }
-        player.getScheduler().run(plugin, task -> action.run(), null);
+        player.getScheduler().run(plugin, task -> {
+            if (!plugin.isEnabled()) {
+                return;
+            }
+            action.run();
+        }, null);
     }
 
     private static boolean sameWorld(Location origin, ManagedMtvPlayer snapshot) {

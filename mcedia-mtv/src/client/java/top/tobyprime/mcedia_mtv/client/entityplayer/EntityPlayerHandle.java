@@ -6,6 +6,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Display.ItemDisplay;
+import net.minecraft.world.item.component.CustomData;
 import org.joml.Quaternionf;
 import org.joml.Vector3d;
 import org.joml.Vector3f;
@@ -25,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -39,9 +41,21 @@ public class EntityPlayerHandle {
 
     private @Nullable String channelId;
     private @Nullable ClientChannelSession channelSession;
-    private final PlayerHost standbyHost = MediaPlayerHostManager.get().createHost();
+    private boolean channelAttached;
+    private @Nullable PlayerHost standbyHost;
     private boolean powered = true;
     private boolean missingHostConfigLogged;
+    private @Nullable CustomData lastCustomData;
+    private HostConfig lastParsedConfig = HostConfig.DEFAULT;
+    private boolean hasLastTransform;
+    private double lastHostX;
+    private double lastHostY;
+    private double lastHostZ;
+    private float lastHostYRot;
+    private float lastHostXRot;
+    private boolean peripheralsSynced;
+    private List<WorldUiScreen> cachedWorldUiScreens = List.of();
+    private boolean worldUiScreensDirty = true;
 
     public EntityPlayerHandle(ItemDisplay display) {
         this.display = display;
@@ -49,45 +63,79 @@ public class EntityPlayerHandle {
 
     public void tick() {
         try {
-            var config = readConfig();
-            syncPowerAndChannel(config.powered(), config.channelId());
-            syncPeripherals(config.masterVolume(), config.peripherals());
+            boolean configChanged = refreshParsedConfig();
+            boolean effectivePowered = lastParsedConfig.powered() && isWithinActiveRange(lastParsedConfig.maxActiveRange());
+            boolean powerOrChannelChanged = syncPowerAndChannel(effectivePowered, lastParsedConfig.channelId());
+
+            var pos = display.position();
+            float yRot = display.getYRot();
+            float xRot = display.getXRot();
+            boolean transformChanged = !hasLastTransform
+                    || pos.x != lastHostX
+                    || pos.y != lastHostY
+                    || pos.z != lastHostZ
+                    || yRot != lastHostYRot
+                    || xRot != lastHostXRot;
+
+            if (configChanged || transformChanged || !peripheralsSynced) {
+                syncPeripherals(lastParsedConfig.masterVolume(), lastParsedConfig.peripherals());
+                lastHostX = pos.x;
+                lastHostY = pos.y;
+                lastHostZ = pos.z;
+                lastHostYRot = yRot;
+                lastHostXRot = xRot;
+                hasLastTransform = true;
+                peripheralsSynced = Minecraft.getInstance().level != null;
+                worldUiScreensDirty = true;
+            } else if (powerOrChannelChanged) {
+                worldUiScreensDirty = true;
+            }
         } catch (Exception e) {
             LOGGER.warn("Error ticking item display player id={}", display.getId(), e);
         }
     }
 
-    private void syncPowerAndChannel(boolean desiredPowered, @Nullable String desiredChannelId) {
+    private boolean syncPowerAndChannel(boolean desiredPowered, @Nullable String desiredChannelId) {
         if (!desiredPowered) {
-            if (powered && channelId != null) {
+            boolean changed = powered || !Objects.equals(channelId, desiredChannelId);
+            if (channelAttached && channelId != null) {
                 detachPeripheralsFromCurrentHost();
                 ClientChannelPlaybackManager.getInstance().detachForPowerOff(channelId);
                 channelSession = null;
+                channelAttached = false;
+                attachPeripheralsToStandbyHost();
+            } else if (powered) {
                 attachPeripheralsToStandbyHost();
             }
             powered = false;
             channelId = desiredChannelId;
-            return;
+            return changed;
         }
 
         boolean wasPowered = powered;
         powered = true;
-        if (!wasPowered) {
+        if (!wasPowered || !channelAttached) {
+            detachPeripheralsFromStandbyHost();
             channelId = desiredChannelId;
             channelSession = ClientChannelPlaybackManager.getInstance().attach(desiredChannelId);
+            channelAttached = channelSession != null;
             reattachPeripherals();
-            return;
+            return true;
         }
 
-        if ((channelId == null && desiredChannelId == null) || (channelId != null && channelId.equals(desiredChannelId))) {
-            return;
+        if (Objects.equals(channelId, desiredChannelId)) {
+            return false;
         }
+        // Detach live peripherals before detaching the old channel so its host cannot close them on destroy.
+        detachPeripheralsFromCurrentHost();
         if (channelId != null) {
             ClientChannelPlaybackManager.getInstance().detach(channelId);
         }
         channelId = desiredChannelId;
         channelSession = ClientChannelPlaybackManager.getInstance().attach(desiredChannelId);
+        channelAttached = channelSession != null;
         reattachPeripherals();
+        return true;
     }
 
     private void syncPeripherals(float masterVolume, List<PeripheralConfig> desiredPeripherals) {
@@ -156,20 +204,52 @@ public class EntityPlayerHandle {
         }
     }
 
+    private PlayerHost ensureStandbyHost() {
+        if (standbyHost == null) {
+            standbyHost = MediaPlayerHostManager.get().createHost();
+        }
+        return standbyHost;
+    }
+
+    private void detachPeripheralsFromStandbyHost() {
+        if (standbyHost == null) {
+            return;
+        }
+        for (var runtime : runtimePeripherals.values()) {
+            switch (runtime) {
+                case ScreenRuntimeHandle screenRuntime -> standbyHost.removePeripheral(screenRuntime.screen());
+                case SpeakerRuntimeHandle speakerRuntime -> standbyHost.removePeripheral(speakerRuntime.speaker());
+            }
+        }
+    }
+
     private void attachPeripheralsToStandbyHost() {
-        var standbyHostId = MediaPlayerHostManager.get().getHostId(standbyHost);
+        if (runtimePeripherals.isEmpty()) {
+            return;
+        }
+        var host = ensureStandbyHost();
+        var standbyHostId = MediaPlayerHostManager.get().getHostId(host);
         if (standbyHostId == null) {
             return;
         }
         for (var runtime : runtimePeripherals.values()) {
             switch (runtime) {
                 case ScreenRuntimeHandle screenRuntime -> MediaPlayerHostManager.get().assignPeripheralToHost(standbyHostId, screenRuntime.screen());
-                case SpeakerRuntimeHandle speakerRuntime -> standbyHost.removePeripheral(speakerRuntime.speaker());
+                case SpeakerRuntimeHandle speakerRuntime -> host.removePeripheral(speakerRuntime.speaker());
             }
         }
     }
 
     private void assignRuntimePeripheral(RuntimePeripheralHandle runtime) {
+        if (!powered) {
+            if (runtime instanceof ScreenRuntimeHandle screenRuntime) {
+                var standbyHostId = MediaPlayerHostManager.get().getHostId(ensureStandbyHost());
+                if (standbyHostId != null) {
+                    MediaPlayerHostManager.get().assignPeripheralToHost(standbyHostId, screenRuntime.screen());
+                }
+            }
+            return;
+        }
         if (channelSession == null) {
             return;
         }
@@ -274,10 +354,13 @@ public class EntityPlayerHandle {
         );
     }
 
-    private HostConfig readConfig() {
+    private boolean refreshParsedConfig() {
         var itemStack = display.getSlot(0).get();
         if (itemStack.isEmpty()) {
-            return HostConfig.DEFAULT;
+            boolean changed = lastCustomData != null || lastParsedConfig != HostConfig.DEFAULT;
+            lastCustomData = null;
+            lastParsedConfig = HostConfig.DEFAULT;
+            return changed;
         }
 
         var customData = itemStack.get(DataComponents.CUSTOM_DATA);
@@ -286,9 +369,22 @@ public class EntityPlayerHandle {
                 LOGGER.info("MTV host display custom data became empty: entityId={}, uuid={}", display.getId(), display.getUUID());
                 missingHostConfigLogged = true;
             }
-            return HostConfig.DEFAULT;
+            boolean changed = lastCustomData != null || lastParsedConfig != HostConfig.DEFAULT;
+            lastCustomData = null;
+            lastParsedConfig = HostConfig.DEFAULT;
+            return changed;
         }
 
+        if (customData == lastCustomData) {
+            return false;
+        }
+
+        lastCustomData = customData;
+        lastParsedConfig = parseConfig(customData);
+        return true;
+    }
+
+    private HostConfig parseConfig(CustomData customData) {
         var tag = customData.copyTag();
         var configTag = tag.getCompoundOrEmpty(EntityPlayerManager.ENTITY_CONFIG_KEY);
         if (configTag.isEmpty()) {
@@ -332,13 +428,11 @@ public class EntityPlayerHandle {
             boundChannelId = "self:" + display.getUUID();
         }
 
-        boolean powered = configTag.getBooleanOr("powered", true);
+        boolean rawPowered = configTag.getBooleanOr("powered", true);
         float maxActiveRange = Math.max(0.0F, configTag.getFloatOr("max_active_range", 0.0F));
-        boolean effectivePowered = powered && isWithinActiveRange(maxActiveRange);
-
         var peripherals = readPeripheralList(configTag.getListOrEmpty("peripherals"));
         float masterVolume = Math.max(0.0F, Math.min(1.0F, configTag.getFloatOr("master_volume", 1.0F)));
-        return new HostConfig(effectivePowered, boundChannelId, masterVolume, maxActiveRange, peripherals);
+        return new HostConfig(rawPowered, boundChannelId, masterVolume, maxActiveRange, peripherals);
     }
 
     private List<PeripheralConfig> readPeripheralList(ListTag peripheralsTag) {
@@ -444,6 +538,10 @@ public class EntityPlayerHandle {
     }
 
     public void destroy(String reason) {
+        destroy(reason, true);
+    }
+
+    public void destroy(String reason, boolean notifyServer) {
         LOGGER.info(
                 "Destroy MTV handle: entityId={}, uuid={}, reason={}, runtimeCount={}, channelId={}",
                 display.getId(),
@@ -452,14 +550,28 @@ public class EntityPlayerHandle {
                 runtimePeripherals.size(),
                 channelId
         );
-        standbyHost.clearPeripherals();
-        MediaPlayerHostManager.get().requestDestroy(standbyHost);
-        if (channelId != null) {
-            ClientChannelPlaybackManager.getInstance().detach(channelId);
+        detachPeripheralsFromCurrentHost();
+        if (standbyHost != null) {
+            standbyHost.clearPeripherals();
+            standbyHost.getPlayer().close();
+            MediaPlayerHostManager.get().requestDestroy(standbyHost);
+            standbyHost = null;
         }
+        if (channelAttached && channelId != null) {
+            ClientChannelPlaybackManager.getInstance().detach(channelId, notifyServer);
+        } else if (!channelAttached && channelId != null) {
+            ClientChannelPlaybackManager.getInstance().destroyIfUnused(channelId);
+        }
+        channelAttached = false;
         channelSession = null;
         channelId = null;
         powered = true;
+        lastCustomData = null;
+        lastParsedConfig = HostConfig.DEFAULT;
+        hasLastTransform = false;
+        peripheralsSynced = false;
+        cachedWorldUiScreens = List.of();
+        worldUiScreensDirty = true;
         destroyAllRuntimePeripherals();
     }
 
@@ -476,6 +588,14 @@ public class EntityPlayerHandle {
      * can keep drawing the idle background; interaction filters them out.
      */
     public List<WorldUiScreen> worldUiScreens() {
+        if (!worldUiScreensDirty) {
+            return cachedWorldUiScreens;
+        }
+        worldUiScreensDirty = false;
+        if (runtimePeripherals.isEmpty()) {
+            cachedWorldUiScreens = List.of();
+            return cachedWorldUiScreens;
+        }
         var screens = new java.util.ArrayList<WorldUiScreen>();
         for (var runtime : runtimePeripherals.values()) {
             if (!(runtime instanceof ScreenRuntimeHandle screenRuntime)) {
@@ -500,12 +620,19 @@ public class EntityPlayerHandle {
             screens.add(new WorldUiScreen(display.getUUID(), screenRuntime.id(), channelId, powered, screen,
                     new WorldUiScreenRaycast.Screen(screenRuntime.id(), center, right, up, width, height)));
         }
-        return List.copyOf(screens);
+        cachedWorldUiScreens = List.copyOf(screens);
+        return cachedWorldUiScreens;
     }
 
     private void destroyRuntimePeripheral(RuntimePeripheralHandle runtime) {
         switch (runtime) {
             case ScreenRuntimeHandle screenRuntime -> {
+                if (channelSession != null) {
+                    channelSession.getHost().removePeripheral(screenRuntime.screen());
+                }
+                if (standbyHost != null) {
+                    standbyHost.removePeripheral(screenRuntime.screen());
+                }
                 LOGGER.info(
                         "Destroy MTV screen runtime: hostEntityId={}, hostUuid={}, runtimeId={}",
                         display.getId(),
@@ -515,6 +642,12 @@ public class EntityPlayerHandle {
                 screenRuntime.screen().close();
             }
             case SpeakerRuntimeHandle speakerRuntime -> {
+                if (channelSession != null) {
+                    channelSession.getHost().removePeripheral(speakerRuntime.speaker());
+                }
+                if (standbyHost != null) {
+                    standbyHost.removePeripheral(speakerRuntime.speaker());
+                }
                 LOGGER.info(
                         "Destroy MTV speaker runtime: hostEntityId={}, hostUuid={}, runtimeId={}",
                         display.getId(),

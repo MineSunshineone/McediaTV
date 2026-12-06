@@ -5,13 +5,17 @@ import top.tobyprime.mcedia.api.media.Media;
 import top.tobyprime.mcedia.api.media.MediaInfo;
 import top.tobyprime.mcedia.api.media.MediaPlayInfo;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MtvMediaMetadataCacheTest {
@@ -78,6 +82,62 @@ class MtvMediaMetadataCacheTest {
         failing.resolveAsync("https://example.test/failing").join();
 
         assertEquals(0, prefetchCount.get());
+    }
+
+    @Test
+    void clearPreventsStaleInFlightResolveFromRepopulatingCache() {
+        var queuedTasks = new ArrayList<Runnable>();
+        var prefetchCount = new AtomicInteger();
+        var cache = new MtvMediaMetadataCache(4, queuedTasks::add,
+                url -> media(new MediaInfo("Title", "Artist", "https://img.test/cover", "test", Map.of())),
+                ignored -> prefetchCount.incrementAndGet());
+
+        var future = cache.resolveAsync("https://example.test/stale");
+        cache.clear();
+        assertEquals(1, queuedTasks.size());
+        queuedTasks.getFirst().run();
+
+        var result = future.join();
+        assertEquals(MtvMediaMetadata.Status.FAILED, result.status());
+        assertEquals(0, cache.size());
+        assertNull(cache.cached("https://example.test/stale"));
+        assertEquals(0, prefetchCount.get());
+    }
+
+    @Test
+    void rejectedExecutorDoesNotLeakInFlightEntry() {
+        var reject = new AtomicInteger(1);
+        Executor flakyExecutor = task -> {
+            if (reject.getAndDecrement() > 0) {
+                throw new RejectedExecutionException("shutting down");
+            }
+            task.run();
+        };
+        var cache = new MtvMediaMetadataCache(4, flakyExecutor,
+                url -> media(new MediaInfo("Recovered", "Artist", "", "test", Map.of())));
+
+        var failed = cache.resolveAsync("https://example.test/retry").join();
+        assertEquals(MtvMediaMetadata.Status.FAILED, failed.status());
+
+        var recovered = cache.resolveAsync("https://example.test/retry").join();
+        assertEquals(MtvMediaMetadata.Status.RESOLVED, recovered.status());
+        assertEquals("Recovered", recovered.title());
+    }
+
+    @Test
+    void nullableMediaInfoFieldsDefaultToEmptyStringsAndCachedSupportsFastAndNormalizedLookup() {
+        var cache = new MtvMediaMetadataCache(4, DIRECT_EXECUTOR,
+                url -> media(new MediaInfo("Title", "Artist", null, "test", null)));
+
+        var resolved = cache.resolveAsync("HTTPS://EXAMPLE.TEST/video").join();
+        assertEquals(MtvMediaMetadata.Status.RESOLVED, resolved.status());
+        assertEquals("Title", resolved.title());
+        assertEquals("Artist", resolved.author());
+        assertEquals("", resolved.description());
+        assertEquals("test", resolved.platform());
+        assertEquals("", resolved.coverUrl());
+        assertEquals(resolved, cache.cached("https://example.test/video"));
+        assertEquals(resolved, cache.cached("  HTTPS://EXAMPLE.TEST/video  "));
     }
 
     private static Media media(MediaInfo info) {

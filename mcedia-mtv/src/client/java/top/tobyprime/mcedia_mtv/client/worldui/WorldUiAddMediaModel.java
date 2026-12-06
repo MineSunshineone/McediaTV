@@ -36,11 +36,11 @@ public final class WorldUiAddMediaModel {
     private final MetadataResolver resolver;
     private final CollectionResolver collectionResolver;
     private final ResolutionScheduler scheduler;
-    private String input = "";
-    private MtvMediaMetadata preview;
-    private MediaCollection collection;
-    private boolean resolving;
-    private boolean collectionResolving;
+    private volatile String input = "";
+    private volatile MtvMediaMetadata preview;
+    private volatile MediaCollection collection;
+    private volatile boolean resolving;
+    private volatile boolean collectionResolving;
     private long pendingRequestId;
     private boolean accepted;
     private boolean pending;
@@ -71,6 +71,18 @@ public final class WorldUiAddMediaModel {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler");
     }
 
+    public static void shutdown() {
+        RESOLUTION_SCHEDULER.shutdownNow();
+    }
+
+    /** Cancels any pending debounced resolution when the add-media screen closes. */
+    public void cancel() {
+        scheduledResolution.cancel();
+        scheduledResolution = Cancellable.NONE;
+        resolving = false;
+        collectionResolving = false;
+    }
+
     public void setInput(String value) {
         scheduledResolution.cancel();
         scheduledResolution = Cancellable.NONE;
@@ -98,22 +110,24 @@ public final class WorldUiAddMediaModel {
             if (!resolvingInput.equals(input)) {
                 return;
             }
-            resolving = false;
-            preview = failure == null && metadata != null
+            MtvMediaMetadata resolvedPreview = failure == null && metadata != null
                     ? metadata : MtvMediaMetadata.failed(resolvingInput, failure == null ? "no metadata" : failure.getMessage());
-            if (preview.status() == MtvMediaMetadata.Status.RESOLVED && !preview.coverUrl().isBlank()) {
-                MtvMediaCoverCache.getInstance().loadAsync(preview.coverUrl());
+            preview = resolvedPreview;
+            resolving = false;
+            if (resolvedPreview.status() == MtvMediaMetadata.Status.RESOLVED && !resolvedPreview.coverUrl().isBlank()) {
+                MtvMediaCoverCache.getInstance().loadAsync(resolvedPreview.coverUrl());
             }
         });
         collectionResolver.resolveCollectionAsync(resolvingInput).whenComplete((resolvedCollection, failure) -> {
             if (!resolvingInput.equals(input)) {
                 return;
             }
-            collectionResolving = false;
-            collection = failure == null && resolvedCollection != null && resolvedCollection.isPresent()
+            MediaCollection resolved = failure == null && resolvedCollection != null && resolvedCollection.isPresent()
                     ? resolvedCollection.get() : null;
-            if (collection != null && collection.getCoverUrl() != null && !collection.getCoverUrl().isBlank()) {
-                MtvMediaCoverCache.getInstance().loadAsync(collection.getCoverUrl());
+            collection = resolved;
+            collectionResolving = false;
+            if (resolved != null && resolved.getCoverUrl() != null && !resolved.getCoverUrl().isBlank()) {
+                MtvMediaCoverCache.getInstance().loadAsync(resolved.getCoverUrl());
             }
         });
     }
@@ -203,13 +217,15 @@ public final class WorldUiAddMediaModel {
 
     /** Localized preview status line for the add-media view, shared by all MC versions. */
     public String previewMessage() {
+        MediaCollection currentCollection = collection;
+        MtvMediaMetadata currentPreview = preview;
         String value;
-        if (collection != null) {
-            value = Component.translatable("mcedia_mtv.add_media.collection_preview", collection.getTitle(), collection.getItems().size()).getString();
-        } else if (preview == null) value = Component.translatable(resolving ? "mcedia_mtv.add_media.resolving" : "mcedia_mtv.add_media.waiting").getString();
-        else if (preview.status() == MtvMediaMetadata.Status.FAILED) value = Component.translatable("mcedia_mtv.add_media.failed", preview.errorReason()).getString();
-        else value = Component.translatable("mcedia_mtv.add_media.preview", preview.title(), preview.author(), preview.platform(), preview.description()).getString()
-                + " | Cover: " + MtvMediaCoverCache.getInstance().statusLabel(preview.coverUrl());
+        if (currentCollection != null) {
+            value = Component.translatable("mcedia_mtv.add_media.collection_preview", currentCollection.getTitle(), currentCollection.getItems().size()).getString();
+        } else if (currentPreview == null) value = Component.translatable(resolving ? "mcedia_mtv.add_media.resolving" : "mcedia_mtv.add_media.waiting").getString();
+        else if (currentPreview.status() == MtvMediaMetadata.Status.FAILED) value = Component.translatable("mcedia_mtv.add_media.failed", currentPreview.errorReason()).getString();
+        else value = Component.translatable("mcedia_mtv.add_media.preview", currentPreview.title(), currentPreview.author(), currentPreview.platform(), currentPreview.description()).getString()
+                + " | Cover: " + MtvMediaCoverCache.getInstance().statusLabel(currentPreview.coverUrl());
         return lastError.name().equals("NONE") ? value : value + " | " + Component.translatable("mcedia_mtv.add_media.server_error", lastError.name()).getString();
     }
 

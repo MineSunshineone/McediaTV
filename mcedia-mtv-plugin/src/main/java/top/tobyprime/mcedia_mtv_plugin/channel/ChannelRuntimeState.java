@@ -139,9 +139,37 @@ public final class ChannelRuntimeState {
         return updatedAtMs;
     }
 
+    public void setUpdatedAtMs(long updatedAtMs) {
+        this.updatedAtMs = Math.max(0L, updatedAtMs);
+    }
+
     public void touch() {
         revision++;
         updatedAtMs = System.currentTimeMillis();
+    }
+
+    /** Creates an isolated deep copy suitable for off-thread persistence. */
+    public ChannelRuntimeState copy() {
+        var snapshot = new ChannelRuntimeState(channelId, channelType);
+        snapshot.revision = this.revision;
+        snapshot.durationMs = this.durationMs;
+        snapshot.playlistCursor = this.playlistCursor;
+        snapshot.playOrderMode = this.playOrderMode;
+        snapshot.creatorName = this.creatorName;
+        snapshot.creatorUuid = this.creatorUuid;
+        snapshot.channelName = this.channelName;
+        snapshot.description = this.description;
+        snapshot.discoverable = this.discoverable;
+        snapshot.publicControl = this.publicControl;
+        snapshot.createdAtMs = this.createdAtMs;
+        snapshot.updatedAtMs = this.updatedAtMs;
+        snapshot.playState.setMediaUrl(this.playState.getMediaUrl());
+        snapshot.playState.setState(this.playState.getState());
+        snapshot.playState.setSpeed(this.playState.getSpeed());
+        snapshot.playState.setMediaTimeMs(this.playState.getMediaTimeMs());
+        snapshot.playState.setPlayTimeMs(this.playState.getPlayTimeMs());
+        snapshot.playlist.addAll(this.playlist);
+        return snapshot;
     }
 
     public long computeCurrentMediaTimeMs(long nowMs) {

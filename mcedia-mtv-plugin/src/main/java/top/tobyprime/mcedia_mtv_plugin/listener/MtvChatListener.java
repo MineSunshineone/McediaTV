@@ -18,12 +18,20 @@ public class MtvChatListener implements Listener {
 
     @EventHandler
     public void onChat(AsyncChatEvent event) {
+        if (gui.isClosed() || !plugin.isEnabled()) {
+            return;
+        }
         Player player = event.getPlayer();
-        String message = net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(event.message());
         if (!gui.isAwaitingInput(player)) {
             return;
         }
+        String message = net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(event.message());
         event.setCancelled(true);
-        player.getScheduler().run(plugin, task -> gui.handleChatInput(player, message), null);
+        player.getScheduler().run(plugin, task -> {
+            if (gui.isClosed() || !plugin.isEnabled()) {
+                return;
+            }
+            gui.handleChatInput(player, message);
+        }, null);
     }
 }

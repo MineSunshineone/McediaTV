@@ -19,4 +19,9 @@ class WorldUiPlaybackPresentationTest {
     void clampsNegativeTimeToZero() {
         assertEquals("0:00 / 0:00", WorldUiPlaybackPresentation.timeLabel(-1L, -1L));
     }
+
+    @Test
+    void formatsLargeMinutesAndZeroPaddedSeconds() {
+        assertEquals("100:09 / 120:59", WorldUiPlaybackPresentation.timeLabel(6_009_000_000L, 7_259_000_000L));
+    }
 }

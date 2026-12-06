@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -21,7 +22,7 @@ import org.slf4j.LoggerFactory;
 public final class MtvMediaMetadataCache {
     private static final Logger LOGGER = LoggerFactory.getLogger(MtvMediaMetadataCache.class);
     private static final int DEFAULT_CAPACITY = 64;
-    private static final Executor DEFAULT_EXECUTOR = Executors.newFixedThreadPool(2, runnable -> {
+    private static final ExecutorService DEFAULT_EXECUTOR = Executors.newFixedThreadPool(2, runnable -> {
         var thread = new Thread(runnable, "mtv-metadata-resolver");
         thread.setDaemon(true);
         return thread;
@@ -35,6 +36,7 @@ public final class MtvMediaMetadataCache {
     private final Object lock = new Object();
     private final LinkedHashMap<String, MtvMediaMetadata> entries = new LinkedHashMap<>(16, 0.75F, true);
     private final Map<String, CompletableFuture<MtvMediaMetadata>> inFlight = new LinkedHashMap<>();
+    private long generation;
 
     public MtvMediaMetadataCache() {
         this(DEFAULT_CAPACITY, DEFAULT_EXECUTOR, MediaResolvers::resolve,
@@ -60,6 +62,12 @@ public final class MtvMediaMetadataCache {
         return INSTANCE;
     }
 
+    /** Stops the shared daemon resolver pool on client shutdown. */
+    public static void shutdown() {
+        INSTANCE.clear();
+        DEFAULT_EXECUTOR.shutdownNow();
+    }
+
     public CompletableFuture<MtvMediaMetadata> resolveAsync(String rawUrl) {
         String normalizedUrl;
         try {
@@ -68,6 +76,8 @@ public final class MtvMediaMetadataCache {
             return CompletableFuture.completedFuture(MtvMediaMetadata.failed(rawUrl == null ? "" : rawUrl.trim(), message(e)));
         }
 
+        CompletableFuture<MtvMediaMetadata> future;
+        long taskGeneration;
         synchronized (lock) {
             MtvMediaMetadata cached = entries.get(normalizedUrl);
             if (cached != null) {
@@ -81,31 +91,56 @@ public final class MtvMediaMetadataCache {
                 return CompletableFuture.completedFuture(MtvMediaMetadata.failed(normalizedUrl, "metadata resolver is busy"));
             }
 
-            var future = new CompletableFuture<MtvMediaMetadata>();
+            future = new CompletableFuture<>();
+            taskGeneration = generation;
             inFlight.put(normalizedUrl, future);
+        }
+
+        try {
             executor.execute(() -> {
                 MtvMediaMetadata result;
-                try {
-                    result = resolve(normalizedUrl);
-                } catch (Exception e) {
-                    result = MtvMediaMetadata.failed(normalizedUrl, message(e));
-                }
+                boolean staleBeforeStart;
                 synchronized (lock) {
-                    inFlight.remove(normalizedUrl);
-                    entries.put(normalizedUrl, result);
-                    while (entries.size() > capacity) {
-                        entries.remove(entries.keySet().iterator().next());
+                    staleBeforeStart = generation != taskGeneration;
+                }
+                if (staleBeforeStart) {
+                    result = MtvMediaMetadata.failed(normalizedUrl, "metadata request cancelled");
+                } else {
+                    try {
+                        result = resolve(normalizedUrl);
+                    } catch (Exception e) {
+                        result = MtvMediaMetadata.failed(normalizedUrl, message(e));
                     }
                 }
-                prefetchCover(result);
+                boolean shouldPrefetch;
+                synchronized (lock) {
+                    inFlight.remove(normalizedUrl, future);
+                    shouldPrefetch = generation == taskGeneration;
+                    if (shouldPrefetch) {
+                        entries.put(normalizedUrl, result);
+                        while (entries.size() > capacity) {
+                            entries.remove(entries.keySet().iterator().next());
+                        }
+                    }
+                }
+                if (shouldPrefetch) {
+                    prefetchCover(result);
+                }
                 future.complete(result);
             });
-            return future;
+        } catch (RuntimeException rejected) {
+            synchronized (lock) {
+                inFlight.remove(normalizedUrl, future);
+            }
+            MtvMediaMetadata failed = MtvMediaMetadata.failed(normalizedUrl, message(rejected));
+            future.complete(failed);
         }
+        return future;
     }
 
     public void clear() {
         synchronized (lock) {
+            generation++;
             entries.clear();
             inFlight.clear();
         }
@@ -118,10 +153,23 @@ public final class MtvMediaMetadataCache {
     }
 
     public MtvMediaMetadata cached(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            return null;
+        }
+        // Fast path: most server URLs are already normalized; avoid URI parsing on render frames.
+        synchronized (lock) {
+            MtvMediaMetadata direct = entries.get(rawUrl);
+            if (direct != null) {
+                return direct;
+            }
+        }
         String normalizedUrl;
         try {
             normalizedUrl = normalizeUrl(rawUrl);
         } catch (Exception ignored) {
+            return null;
+        }
+        if (normalizedUrl.equals(rawUrl)) {
             return null;
         }
         synchronized (lock) {
@@ -132,19 +180,20 @@ public final class MtvMediaMetadataCache {
     private MtvMediaMetadata resolve(String normalizedUrl) {
         Media media = Objects.requireNonNull(resolver.apply(normalizedUrl), "resolver returned null media");
         MediaInfo info = Objects.requireNonNull(media.getInfo(), "media info is missing");
-        String description = info.getExtraMetadata().getOrDefault("description", "");
+        Map<String, String> extraMetadata = info.getExtraMetadata();
+        String description = extraMetadata == null ? "" : Objects.requireNonNullElse(extraMetadata.get("description"), "");
         MtvMediaMetadata metadata = new MtvMediaMetadata(
                 normalizedUrl,
-                info.getTitle(),
-                info.getArtist(),
+                Objects.requireNonNullElse(info.getTitle(), ""),
+                Objects.requireNonNullElse(info.getArtist(), ""),
                 description,
-                info.getPlatform(),
-                info.getCoverUrl() == null ? "" : info.getCoverUrl(),
+                Objects.requireNonNullElse(info.getPlatform(), ""),
+                Objects.requireNonNullElse(info.getCoverUrl(), ""),
                 MtvMediaMetadata.Status.RESOLVED,
                 ""
         );
         LOGGER.debug("MTV metadata resolved: url={}, platform={}, title={}, coverUrl={}",
-                normalizedUrl, info.getPlatform(), info.getTitle(), metadata.coverUrl());
+                normalizedUrl, metadata.platform(), metadata.title(), metadata.coverUrl());
         return metadata;
     }
 

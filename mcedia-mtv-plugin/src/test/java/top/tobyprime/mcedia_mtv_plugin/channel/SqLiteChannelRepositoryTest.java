@@ -391,6 +391,45 @@ class SqLiteChannelRepositoryTest {
         });
     }
 
+    @Test
+    void roundTripUpdatedAtMs() {
+        var state = createState("ch:updated", MtvChannelType.BROADCAST);
+        state.setUpdatedAtMs(123_456_789L);
+        repo.save(state);
+
+        var loaded = repo.load("ch:updated");
+        assertNotNull(loaded);
+        assertEquals(123_456_789L, loaded.getUpdatedAtMs());
+    }
+
+    @Test
+    void applyBatchPersistsSavesAndDeletesAtomically() {
+        repo.save(createState("batch:old", MtvChannelType.BROADCAST));
+        var s1 = createState("batch:1", MtvChannelType.BROADCAST);
+        s1.setChannelName("One");
+        var s2 = createState("batch:2", MtvChannelType.SELF);
+        s2.setChannelName("Two");
+
+        repo.applyBatch(List.of(s1, s2), List.of("batch:old"));
+
+        assertNull(repo.load("batch:old"));
+        assertEquals("One", repo.load("batch:1").getChannelName());
+        assertEquals("Two", repo.load("batch:2").getChannelName());
+    }
+
+    @Test
+    void operationsAfterCloseSafelyNoOp() throws Exception {
+        repo.save(createState("ch:before-close", MtvChannelType.BROADCAST));
+        repo.close();
+        repo.close(); // idempotent
+
+        assertNull(repo.load("ch:before-close"));
+        assertTrue(repo.list().isEmpty());
+        assertDoesNotThrow(() -> repo.save(createState("ch:after-close", MtvChannelType.BROADCAST)));
+        assertDoesNotThrow(() -> repo.delete("ch:before-close"));
+        assertDoesNotThrow(() -> repo.applyBatch(List.of(createState("ch:b", MtvChannelType.SELF)), List.of("ch:before-close")));
+    }
+
     private static ChannelRuntimeState createState(String id, MtvChannelType type) {
         var state = new ChannelRuntimeState(id, type);
         state.setCreatedAtMs(System.currentTimeMillis());

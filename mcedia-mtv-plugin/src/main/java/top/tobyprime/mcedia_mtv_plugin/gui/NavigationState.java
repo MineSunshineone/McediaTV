@@ -16,9 +16,11 @@ import java.util.Deque;
  * </p>
  */
 public class NavigationState {
+    private static final int MAX_HISTORY_SIZE = 64;
+
     private final Deque<PageEntry> backStack = new ArrayDeque<>();
     private final Deque<PageEntry> forwardStack = new ArrayDeque<>();
-    private PageEntry current;
+    private volatile PageEntry current;
 
     public NavigationState(PageEntry initial) {
         this.current = initial;
@@ -26,7 +28,12 @@ public class NavigationState {
 
     /** Navigate to a new page — push current to back, clear forward. */
     public void navigate(PageEntry entry) {
-        if (current != null) backStack.push(current);
+        if (current != null) {
+            backStack.push(current);
+            while (backStack.size() > MAX_HISTORY_SIZE) {
+                backStack.removeLast();
+            }
+        }
         current = entry;
         forwardStack.clear();
     }

@@ -232,6 +232,13 @@ public class ChannelMenuPage extends GuiPage {
         String channelId = entry.getState("channel_id", "");
         String input = message.trim();
 
+        if (uuid == null) {
+            var state = context.manager().getChannelService().ensureChannelState(channelId);
+            if (state == null || !canControl(player, context, state)) {
+                return true;
+            }
+        }
+
         switch (awaiting) {
             case "channel_insert_next" -> {
                 if (uuid != null) {

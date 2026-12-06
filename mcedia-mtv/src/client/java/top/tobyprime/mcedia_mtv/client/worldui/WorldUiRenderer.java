@@ -10,25 +10,26 @@ import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.phys.Vec3;
-import org.joml.Vector3f;
 import org.joml.Matrix3f;
 import org.joml.Quaternionf;
+import org.joml.Vector3f;
 import top.tobyprime.mcedia.api.player.MediaPlay;
 import top.tobyprime.mcedia.api.player.PlaybackState;
 import top.tobyprime.mcedia_core.client.renderer.McediaRenderTypes;
 import top.tobyprime.mcedia_core.client.renderer.PlayerScreenEntityRenderer;
 import top.tobyprime.mcedia_mtv.client.channel.ClientChannelPlaybackManager;
 import top.tobyprime.mcedia_mtv.client.channel.ClientChannelPlaybackSnapshot;
-import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiPlaylistCache;
-import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiPlaylistManifest;
 import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiControlState;
 import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiControlStateCache;
-import top.tobyprime.mcedia_mtv.client.metadata.MtvMediaMetadata;
-import top.tobyprime.mcedia_mtv.client.metadata.MtvMediaMetadataCache;
-import top.tobyprime.mcedia_mtv.client.metadata.MtvMediaCover;
-import top.tobyprime.mcedia_mtv.client.metadata.MtvMediaCoverCache;
+import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiPlaylistCache;
+import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiPlaylistManifest;
+import top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiPlaylistPage;
 import top.tobyprime.mcedia_mtv.client.entityplayer.EntityPlayerHandle;
 import top.tobyprime.mcedia_mtv.client.entityplayer.MtvScreenPeripheral;
+import top.tobyprime.mcedia_mtv.client.metadata.MtvMediaMetadata;
+import top.tobyprime.mcedia_mtv.client.metadata.MtvMediaMetadataCache;
+
+import java.util.Objects;
 
 /**
  * Version-independent world-plane control drawing shared by every MC version's
@@ -54,6 +55,18 @@ public final class WorldUiRenderer {
     /** Tooltip pill height: reference screen height; the pill is drawn at a 0.0016 text scale. */
     private static final float TOOLTIP_SCALE = 0.0016F;
 
+    private static final float[] ANCHOR_SPEED = { .20F, .785F };
+    private static final float[] ANCHOR_PREVIOUS = { .30F, .785F };
+    private static final float[] ANCHOR_TOGGLE_PAUSE = { .40F, .785F };
+    private static final float[] ANCHOR_NEXT = { .50F, .785F };
+    private static final float[] ANCHOR_QUEUE = { .60F, .785F };
+    private static final float[] ANCHOR_MUTE = { .70F, .785F };
+    private static final float[] ANCHOR_TOGGLE = { .80F, .785F };
+    private static final float[] ANCHOR_ADD_MEDIA = { .89F, .115F };
+    private static final float[] ANCHOR_BRIGHTNESS = { .14F, .44F };
+    private static final float[] ANCHOR_VOLUME = { .19F, .44F };
+    private static final float[] ANCHOR_DANMAKU = { .19F, .64F };
+
     private WorldUiRenderer() { }
 
     public static WorldUiPresentationState presentation() {
@@ -77,8 +90,9 @@ public final class WorldUiRenderer {
         state.danmakuSession = peripheral.getDanmakuSession();
         state.danmakuVisible = peripheral.isDanmakuVisible();
         state.progressBarVisible = peripheral.isProgressBarVisible();
-        state.statusText = localizedStatus(peripheral.getPlaybackState());
-        state.playbackState = peripheral.getPlaybackState();
+        PlaybackState playbackState = peripheral.getPlaybackState();
+        state.statusText = localizedStatus(playbackState);
+        state.playbackState = playbackState;
         state.errorMessage = peripheral.getErrorMessage();
         if (state.media != null) {
             long duration = state.media.getDuration();
@@ -101,10 +115,19 @@ public final class WorldUiRenderer {
     /** Draws the control UI for one screen.  The video layer must already be submitted by the version shim. */
     public static void drawControls(SubmitNodeCollector collector, PoseStack pose, Vec3 camera,
                                     EntityPlayerHandle.WorldUiScreen screen) {
+        if (!PRESENTATION.hasAnyVisibleTarget()) {
+            return;
+        }
+        if (!screen.powered()
+                || screen.channelId() == null || screen.channelId().isBlank()
+                || screen.screenId() == null || screen.screenId().isBlank()) {
+            return;
+        }
         var snapshot = ClientChannelPlaybackManager.getInstance().snapshot(screen.channelId());
         var target = new WorldUiInteractionState.Target(screen.mtvUuid(), screen.screenId(), screen.channelId(), snapshot.revision());
         if (!PRESENTATION.shouldRender(target)) return;
         WorldUiScreenRaycast.Screen plane = screen.plane();
+        PlaneFrame frame = new PlaneFrame(plane);
         // The whole UI is drawn in the screen's local frame: translate to the camera-relative
         // plane centre once, then submit small local-coordinate vertices. At large world
         // coordinates (10000+) absolute float positions lose the precision needed to keep the
@@ -120,113 +143,114 @@ public final class WorldUiRenderer {
                     (float) (plane.center().z - camera.z)
             );
             if (!PRESENTATION.isExpanded(target)) {
-                quadZ(collector, pose, camera, plane, .93F, .93F, .99F, .99F, 0xFF282828, 0.003F);
-                drawIconCentered(collector, pose, camera, plane, icon("plus"), .93F, .93F, .99F, .99F, 0xFFFFFFFF);
+                quadZ(collector, pose, frame, .93F, .93F, .99F, .99F, 0xFF282828, 0.003F);
+                drawIconCentered(collector, pose, frame, icon("plus"), .93F, .93F, .99F, .99F, 0xFFFFFFFF);
                 return;
             }
             var media = screen.peripheral().getMediaPlay();
-            drawMediaHeader(collector, pose, camera, plane, snapshot);
+            String mediaUrl = snapshot.mediaUrl();
+            MtvMediaMetadata currentMetadata = (mediaUrl == null || mediaUrl.isBlank())
+                    ? null : MtvMediaMetadataCache.getInstance().cached(mediaUrl);
+            drawMediaHeader(collector, pose, frame, mediaUrl, currentMetadata);
             WorldUiHit hit = PRESENTATION.hit();
             WorldUiHit.Kind hovered = hit.kind();
             WorldUiControlState controlState = WorldUiControlStateCache.getInstance().state(screen.mtvUuid(), screen.screenId());
             float volume = controlState == null ? 1.0F : controlState.masterVolume();
-            drawLeftPanel(collector, pose, camera, plane,
+            drawLeftPanel(collector, pose, frame,
                     controlState == null ? 8 : controlState.brightness(),
                     volume,
                     controlState == null || controlState.danmakuVisible(),
                     hovered);
-            drawProgress(collector, pose, camera, plane, media);
-            drawTransport(collector, pose, camera, plane, hovered);
-            drawControlLabels(collector, pose, camera, plane, media, snapshot, volume);
+            drawProgress(collector, pose, frame, media);
+            drawTransport(collector, pose, frame, hovered);
+            drawControlLabels(collector, pose, frame, media, snapshot, volume);
             if (WorldUiLayout.showsDetails(plane.width(), plane.height())) {
-                drawCover(collector, pose, camera, plane, snapshot);
-                if (PRESENTATION.isPlaylistExpanded()) drawPlaylist(collector, pose, camera, plane, snapshot, hit);
+                drawCover(collector, pose, frame, currentMetadata);
+                if (PRESENTATION.isPlaylistExpanded()) drawPlaylist(collector, pose, frame, snapshot, hit);
             }
-            drawTooltip(collector, pose, camera, plane, hit, snapshot);
+            drawTooltip(collector, pose, frame, hit, snapshot);
         } finally {
             pose.popPose();
         }
     }
 
     /** Left-side vertical brightness/volume bars with a danmaku toggle below. */
-    private static void drawLeftPanel(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawLeftPanel(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                       int brightness, float volume, boolean danmakuVisible, WorldUiHit.Kind hovered) {
-        drawIconCentered(collector, pose, camera, screen, icon("brightness"), .035F, .24F, .065F, .28F, 0xFFDDDDDD, 0.005F);
-        drawVerticalBar(collector, pose, camera, screen, .035F, .065F, .30F, .58F,
+        drawIconCentered(collector, pose, frame, icon("brightness"), .035F, .24F, .065F, .28F, 0xFFDDDDDD, 0.005F);
+        drawVerticalBar(collector, pose, frame, .035F, .065F, .30F, .58F,
                 brightness / 15.0F, hovered == WorldUiHit.Kind.BRIGHTNESS);
-        drawIconCentered(collector, pose, camera, screen, icon(volume <= 0.01F ? "volume-off" : "volume-high"), .075F, .24F, .105F, .28F, 0xFFDDDDDD, 0.005F);
-        drawVerticalBar(collector, pose, camera, screen, .075F, .105F, .30F, .58F,
+        drawIconCentered(collector, pose, frame, icon(volume <= 0.01F ? "volume-off" : "volume-high"), .075F, .24F, .105F, .28F, 0xFFDDDDDD, 0.005F);
+        drawVerticalBar(collector, pose, frame, .075F, .105F, .30F, .58F,
                 volume, hovered == WorldUiHit.Kind.VOLUME);
-        quadZ(collector, pose, camera, screen, .035F, .60F, .105F, .68F,
+        quadZ(collector, pose, frame, .035F, .60F, .105F, .68F,
                 hovered == WorldUiHit.Kind.DANMAKU ? COLOR_BUTTON_HOVER : (danmakuVisible ? 0xFF3A5A3A : COLOR_BUTTON), 0.003F);
-        drawIconCentered(collector, pose, camera, screen, icon("danmaku"), .035F, .60F, .105F, .68F,
+        drawIconCentered(collector, pose, frame, icon("danmaku"), .035F, .60F, .105F, .68F,
                 danmakuVisible ? 0xFFFFFFFF : 0xFF666666, 0.005F);
     }
 
     /** A vertical track filled bottom-up with a thumb, value in 0..1. */
-    private static void drawVerticalBar(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawVerticalBar(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                         float left, float right, float top, float bottom, float value, boolean hovered) {
-        quadZ(collector, pose, camera, screen, left, top, right, bottom,
+        quadZ(collector, pose, frame, left, top, right, bottom,
                 hovered ? COLOR_BUTTON_HOVER : COLOR_TRACK, 0.004F);
         float fill = Math.max(0.0F, Math.min(1.0F, value));
         float fillTop = bottom - (bottom - top) * fill;
         if (fill > 0F) {
-            quadZ(collector, pose, camera, screen, left, fillTop, right, bottom, COLOR_FILL, 0.005F);
+            quadZ(collector, pose, frame, left, fillTop, right, bottom, COLOR_FILL, 0.005F);
         }
-        quadZ(collector, pose, camera, screen, left - 0.006F, fillTop - 0.008F, right + 0.006F, fillTop + 0.008F, COLOR_THUMB, 0.006F);
+        quadZ(collector, pose, frame, left - 0.006F, fillTop - 0.008F, right + 0.006F, fillTop + 0.008F, COLOR_THUMB, 0.006F);
     }
 
-    private static void drawProgress(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen, MediaPlay media) {
-        quadZ(collector, pose, camera, screen, .16F, .945F, .96F, .965F, COLOR_TRACK, 0.004F);
+    private static void drawProgress(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame, MediaPlay media) {
+        quadZ(collector, pose, frame, .16F, .945F, .96F, .965F, COLOR_TRACK, 0.004F);
         float progress = progress(media);
         if (progress > 0F) {
             float endU = .16F + .80F * progress;
-            quadZ(collector, pose, camera, screen, .16F, .945F, endU, .965F, COLOR_FILL, 0.005F);
-            quadZ(collector, pose, camera, screen, endU - 0.008F, .940F, endU + 0.008F, .970F, COLOR_THUMB, 0.006F);
+            quadZ(collector, pose, frame, .16F, .945F, endU, .965F, COLOR_FILL, 0.005F);
+            quadZ(collector, pose, frame, endU - 0.008F, .940F, endU + 0.008F, .970F, COLOR_THUMB, 0.006F);
         }
     }
 
-    private static void drawTransport(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen, WorldUiHit.Kind hovered) {
-        quadZ(collector, pose, camera, screen, .16F, .82F, .24F, .90F, hovered == WorldUiHit.Kind.SPEED ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
-        quadZ(collector, pose, camera, screen, .26F, .82F, .34F, .90F, hovered == WorldUiHit.Kind.PREVIOUS ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
-        quadZ(collector, pose, camera, screen, .36F, .82F, .44F, .90F, hovered == WorldUiHit.Kind.TOGGLE_PAUSE ? COLOR_PLAY_HOVER : COLOR_PLAY, 0.003F);
-        quadZ(collector, pose, camera, screen, .46F, .82F, .54F, .90F, hovered == WorldUiHit.Kind.NEXT ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
-        quadZ(collector, pose, camera, screen, .56F, .82F, .64F, .90F, hovered == WorldUiHit.Kind.QUEUE ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
-        quadZ(collector, pose, camera, screen, .66F, .82F, .74F, .90F, hovered == WorldUiHit.Kind.MUTE ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
-        quadZ(collector, pose, camera, screen, .76F, .82F, .84F, .90F, hovered == WorldUiHit.Kind.TOGGLE ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
+    private static void drawTransport(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame, WorldUiHit.Kind hovered) {
+        quadZ(collector, pose, frame, .16F, .82F, .24F, .90F, hovered == WorldUiHit.Kind.SPEED ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
+        quadZ(collector, pose, frame, .26F, .82F, .34F, .90F, hovered == WorldUiHit.Kind.PREVIOUS ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
+        quadZ(collector, pose, frame, .36F, .82F, .44F, .90F, hovered == WorldUiHit.Kind.TOGGLE_PAUSE ? COLOR_PLAY_HOVER : COLOR_PLAY, 0.003F);
+        quadZ(collector, pose, frame, .46F, .82F, .54F, .90F, hovered == WorldUiHit.Kind.NEXT ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
+        quadZ(collector, pose, frame, .56F, .82F, .64F, .90F, hovered == WorldUiHit.Kind.QUEUE ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
+        quadZ(collector, pose, frame, .66F, .82F, .74F, .90F, hovered == WorldUiHit.Kind.MUTE ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
+        quadZ(collector, pose, frame, .76F, .82F, .84F, .90F, hovered == WorldUiHit.Kind.TOGGLE ? COLOR_BUTTON_HOVER : COLOR_BUTTON, 0.003F);
     }
 
-    private static void drawControlLabels(SubmitNodeCollector collector, PoseStack pose, Vec3 camera,
-                                          WorldUiScreenRaycast.Screen screen, MediaPlay media, ClientChannelPlaybackSnapshot snapshot, float volume) {
+    private static void drawControlLabels(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
+                                          MediaPlay media, ClientChannelPlaybackSnapshot snapshot, float volume) {
         long durationUs = mediaDurationUs(media, snapshot);
         long positionUs = mediaPositionUs(media, snapshot, durationUs);
-        drawLabel(collector, pose, camera, screen, WorldUiPlaybackPresentation.timeLabel(positionUs, durationUs),
+        drawLabel(collector, pose, frame, WorldUiPlaybackPresentation.timeLabel(positionUs, durationUs),
                 .03F, .94F, .002F, 0xFFD0D0D0, 0xFF141414, 0.006F);
-        drawCenteredText(collector, pose, camera, screen, Math.round(snapshot.speed() * 10.0F) / 10.0F + "x", .20F, .86F, .0018F, 0xFFE0E0E0);
-        drawIconCentered(collector, pose, camera, screen, icon("skip-previous"), .26F, .82F, .34F, .90F, 0xFFFFFFFF);
-        drawIconCentered(collector, pose, camera, screen, icon(snapshot.paused() ? "play" : "pause"), .36F, .82F, .44F, .90F, 0xFF101010);
-        drawIconCentered(collector, pose, camera, screen, icon("skip-next"), .46F, .82F, .54F, .90F, 0xFFFFFFFF);
-        drawIconCentered(collector, pose, camera, screen, icon("playlist-music"), .56F, .82F, .64F, .90F, 0xFFFFFFFF);
-        drawIconCentered(collector, pose, camera, screen, icon(volume <= 0.01F ? "volume-off" : "volume-high"), .66F, .82F, .74F, .90F, 0xFFFFFFFF);
-        drawIconCentered(collector, pose, camera, screen, icon("chevron-down"), .76F, .82F, .84F, .90F, 0xFFFFFFFF);
+        drawCenteredText(collector, pose, frame, Math.round(snapshot.speed() * 10.0F) / 10.0F + "x", .20F, .86F, .0018F, 0xFFE0E0E0);
+        drawIconCentered(collector, pose, frame, icon("skip-previous"), .26F, .82F, .34F, .90F, 0xFFFFFFFF);
+        drawIconCentered(collector, pose, frame, icon(snapshot.paused() ? "play" : "pause"), .36F, .82F, .44F, .90F, 0xFF101010);
+        drawIconCentered(collector, pose, frame, icon("skip-next"), .46F, .82F, .54F, .90F, 0xFFFFFFFF);
+        drawIconCentered(collector, pose, frame, icon("playlist-music"), .56F, .82F, .64F, .90F, 0xFFFFFFFF);
+        drawIconCentered(collector, pose, frame, icon(volume <= 0.01F ? "volume-off" : "volume-high"), .66F, .82F, .74F, .90F, 0xFFFFFFFF);
+        drawIconCentered(collector, pose, frame, icon("chevron-down"), .76F, .82F, .84F, .90F, 0xFFFFFFFF);
     }
 
     /** Always-visible media identity: title (or file name) plus the source link. */
-    private static void drawMediaHeader(SubmitNodeCollector collector, PoseStack pose, Vec3 camera,
-                                        WorldUiScreenRaycast.Screen screen, ClientChannelPlaybackSnapshot snapshot) {
-        String mediaUrl = snapshot.mediaUrl();
+    private static void drawMediaHeader(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
+                                        String mediaUrl, MtvMediaMetadata metadata) {
         if (mediaUrl == null || mediaUrl.isBlank()) {
             return;
         }
-        String title = mediaTitle(mediaUrl);
+        String title = mediaTitle(mediaUrl, metadata);
         // Background is tall enough for the URL line below the title (submitText's y is the text top).
-        quadZ(collector, pose, camera, screen, .02F, .012F, .66F, .074F, 0xFF141414, 0.003F);
-        drawText(collector, pose, camera, screen, title, .03F, .018F, .0022F, 0xFFF0F0F0);
-        drawText(collector, pose, camera, screen, truncate(mediaUrl, 52), .03F, .052F, .0014F, 0xFF9A9A9A);
+        quadZ(collector, pose, frame, .02F, .012F, .66F, .074F, 0xFF141414, 0.003F);
+        drawText(collector, pose, frame, title, .03F, .018F, .0022F, 0xFFF0F0F0);
+        drawText(collector, pose, frame, truncate(mediaUrl, 52), .03F, .052F, .0014F, 0xFF9A9A9A);
     }
 
-    private static String mediaTitle(String mediaUrl) {
-        MtvMediaMetadata metadata = MtvMediaMetadataCache.getInstance().cached(mediaUrl);
+    private static String mediaTitle(String mediaUrl, MtvMediaMetadata metadata) {
         if (metadata != null && metadata.status() == MtvMediaMetadata.Status.RESOLVED && !metadata.title().isBlank()) {
             return truncate(metadata.title(), 42);
         }
@@ -248,111 +272,111 @@ public final class WorldUiRenderer {
         };
     }
 
-    private static void drawIconCentered(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawIconCentered(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                          Identifier textureId, float u1, float v1, float u2, float v2, int color) {
-        drawIconCentered(collector, pose, camera, screen, textureId, u1, v1, u2, v2, color, 0.005F, 0.6F);
+        drawIconCentered(collector, pose, frame, textureId, u1, v1, u2, v2, color, 0.005F, 0.6F);
     }
 
-    private static void drawIconCentered(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawIconCentered(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                          Identifier textureId, float u1, float v1, float u2, float v2, int color, float z) {
-        drawIconCentered(collector, pose, camera, screen, textureId, u1, v1, u2, v2, color, z, 0.6F);
+        drawIconCentered(collector, pose, frame, textureId, u1, v1, u2, v2, color, z, 0.6F);
     }
 
-    private static void drawIconCentered(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawIconCentered(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                          Identifier textureId, float u1, float v1, float u2, float v2, int color, float z, float sizeFactor) {
         // Icons are square textures; a screen's UV space is not square (16:9), so the
         // icon must be sized to the smaller physical dimension to avoid stretching.
+        WorldUiScreenRaycast.Screen screen = frame.screen;
         float cu = (u1 + u2) * 0.5F, cv = (v1 + v2) * 0.5F;
         float cellWidth = (u2 - u1) * screen.width();
         float cellHeight = (v2 - v1) * screen.height();
         float size = Math.min(cellWidth, cellHeight) * sizeFactor;
         float du = size / screen.width();
         float dv = size / screen.height();
-        texturedQuadColor(collector, pose, camera, screen, textureId, cu - du * 0.5F, cv - dv * 0.5F, cu + du * 0.5F, cv + dv * 0.5F, color, z);
+        texturedQuadColor(collector, pose, frame, textureId, cu - du * 0.5F, cv - dv * 0.5F, cu + du * 0.5F, cv + dv * 0.5F, color, z);
     }
 
-    private static void drawPlaylist(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawPlaylist(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                      ClientChannelPlaybackSnapshot snapshot, WorldUiHit hit) {
-        quad(collector, pose, camera, screen, .68F, .04F, .98F, .64F, 0xFF161616);
+        quad(collector, pose, frame, .68F, .04F, .98F, .64F, 0xFF161616);
         // Header row: play order, page back/forward, add media, clear.
-        quadZ(collector, pose, camera, screen, .70F, .05F, .75F, .09F, 0xFF3A3A3A, 0.003F);
-        quadZ(collector, pose, camera, screen, .755F, .05F, .805F, .09F, 0xFF2A2A2A, 0.003F);
-        quadZ(collector, pose, camera, screen, .81F, .05F, .86F, .09F, 0xFF2A2A2A, 0.003F);
-        quadZ(collector, pose, camera, screen, .865F, .05F, .915F, .09F, 0xFF3A3A3A, 0.003F);
-        quadZ(collector, pose, camera, screen, .92F, .05F, .97F, .09F, 0xFF3A3A3A, 0.003F);
+        quadZ(collector, pose, frame, .70F, .05F, .75F, .09F, 0xFF3A3A3A, 0.003F);
+        quadZ(collector, pose, frame, .755F, .05F, .805F, .09F, 0xFF2A2A2A, 0.003F);
+        quadZ(collector, pose, frame, .81F, .05F, .86F, .09F, 0xFF2A2A2A, 0.003F);
+        quadZ(collector, pose, frame, .865F, .05F, .915F, .09F, 0xFF3A3A3A, 0.003F);
+        quadZ(collector, pose, frame, .92F, .05F, .97F, .09F, 0xFF3A3A3A, 0.003F);
         WorldUiPlaylistManifest manifest = WorldUiPlaylistCache.getInstance().manifest(snapshot.channelId()).orElse(null);
-        drawIconCentered(collector, pose, camera, screen, icon(playOrderIcon(manifest == null ? "SEQUENTIAL" : manifest.playOrderMode())), .70F, .05F, .75F, .09F, 0xFFDDDDDD, 0.005F);
-        drawIconCentered(collector, pose, camera, screen, icon("chevron-left"), .755F, .05F, .805F, .09F, 0xFFFFFFFF, 0.005F);
-        drawIconCentered(collector, pose, camera, screen, icon("chevron-right"), .81F, .05F, .86F, .09F, 0xFFFFFFFF, 0.005F);
-        drawIconCentered(collector, pose, camera, screen, icon("playlist-plus"), .865F, .05F, .915F, .09F, 0xFFFFFFFF, 0.005F);
-        drawIconCentered(collector, pose, camera, screen, icon("delete"), .92F, .05F, .97F, .09F, 0xFFDDDDDD, 0.005F);
+        drawIconCentered(collector, pose, frame, icon(playOrderIcon(manifest == null ? "SEQUENTIAL" : manifest.playOrderMode())), .70F, .05F, .75F, .09F, 0xFFDDDDDD, 0.005F);
+        drawIconCentered(collector, pose, frame, icon("chevron-left"), .755F, .05F, .805F, .09F, 0xFFFFFFFF, 0.005F);
+        drawIconCentered(collector, pose, frame, icon("chevron-right"), .81F, .05F, .86F, .09F, 0xFFFFFFFF, 0.005F);
+        drawIconCentered(collector, pose, frame, icon("playlist-plus"), .865F, .05F, .915F, .09F, 0xFFFFFFFF, 0.005F);
+        drawIconCentered(collector, pose, frame, icon("delete"), .92F, .05F, .97F, .09F, 0xFFDDDDDD, 0.005F);
         if (manifest == null) {
             return;
         }
         int start = PRESENTATION.playlistStart();
-        var page = WorldUiPlaylistCache.getInstance().pageAt(snapshot.channelId(), (start / 32) * 32).orElse(null);
+        int cachedPageOffset = -1;
+        WorldUiPlaylistPage page = null;
         int hoveredRow = hit.kind() == WorldUiHit.Kind.PLAYLIST_ITEM ? hit.index() : -1;
         for (int row = 0; row < 7; row++) {
             float top = .10F + row * .075F, bottom = top + .06F;
             int index = start + row;
+            int pageOffset = (index / 32) * 32;
+            if (pageOffset != cachedPageOffset) {
+                page = WorldUiPlaylistCache.getInstance().pageAt(snapshot.channelId(), pageOffset).orElse(null);
+                cachedPageOffset = pageOffset;
+            }
             int pageIndex = page == null ? -1 : index - page.offset();
             boolean present = pageIndex >= 0 && pageIndex < page.mediaUrls().size();
             boolean current = present && index == manifest.cursor();
             boolean hovered = index == hoveredRow;
-            quadZ(collector, pose, camera, screen, .70F, top, .97F, bottom,
+            quadZ(collector, pose, frame, .70F, top, .97F, bottom,
                     current ? (hovered ? 0xFF5A5A5A : 0xFF444444) : (hovered ? 0xFF3D3D3D : 0xFF242424), 0.003F);
             if (present) {
-                if (page != null) {
-                    String mediaUrl = page.mediaUrls().get(pageIndex);
-                    drawPlaylistCover(collector, pose, camera, screen, mediaUrl, .71F, top + .001F, .77F, bottom - .001F);
-                    drawMetadataText(collector, pose, camera, screen, mediaUrl, .775F, top + .012F, .0015F, 0xFFE8E8E8, 14);
-                }
+                String mediaUrl = page.mediaUrls().get(pageIndex);
+                MtvMediaMetadata rowMetadata = MtvMediaMetadataCache.getInstance().cached(mediaUrl);
+                drawPlaylistCover(collector, pose, frame, rowMetadata, .71F, top + .001F, .77F, bottom - .001F);
+                drawMetadataText(collector, pose, frame, rowMetadata, .775F, top + .012F, .0015F, 0xFFE8E8E8, 14);
                 // Up/down moves stack vertically in two tight columns; delete is the far-right strip.
-                quadZ(collector, pose, camera, screen, .895F, top + .004F, .92F, top + .028F, 0xFF3A3A3A, 0.004F);
-                quadZ(collector, pose, camera, screen, .895F, top + .032F, .92F, bottom - .004F, 0xFF3A3A3A, 0.004F);
-                quadZ(collector, pose, camera, screen, .92F, top + .004F, .945F, top + .028F, 0xFF3A3A3A, 0.004F);
-                quadZ(collector, pose, camera, screen, .92F, top + .032F, .945F, bottom - .004F, 0xFF3A3A3A, 0.004F);
-                quadZ(collector, pose, camera, screen, .945F, top + .005F, .97F, bottom - .005F, 0xFF703030, 0.004F);
-                drawIconCentered(collector, pose, camera, screen, icon("arrow-up"), .895F, top, .92F, top + .028F, 0xFFCCCCCC, 0.006F, 0.4F);
-                drawIconCentered(collector, pose, camera, screen, icon("arrow-down"), .895F, top + .032F, .92F, bottom, 0xFFCCCCCC, 0.006F, 0.4F);
-                drawIconCentered(collector, pose, camera, screen, icon("skip-previous"), .92F, top, .945F, top + .028F, 0xFFCCCCCC, 0.006F, 0.4F);
-                drawIconCentered(collector, pose, camera, screen, icon("skip-next"), .92F, top + .032F, .945F, bottom, 0xFFCCCCCC, 0.006F, 0.4F);
-                drawIconCentered(collector, pose, camera, screen, icon("close"), .945F, top, .97F, bottom, 0xFFFFAAAA, 0.006F, 0.45F);
+                quadZ(collector, pose, frame, .895F, top + .004F, .92F, top + .028F, 0xFF3A3A3A, 0.004F);
+                quadZ(collector, pose, frame, .895F, top + .032F, .92F, bottom - .004F, 0xFF3A3A3A, 0.004F);
+                quadZ(collector, pose, frame, .92F, top + .004F, .945F, top + .028F, 0xFF3A3A3A, 0.004F);
+                quadZ(collector, pose, frame, .92F, top + .032F, .945F, bottom - .004F, 0xFF3A3A3A, 0.004F);
+                quadZ(collector, pose, frame, .945F, top + .005F, .97F, bottom - .005F, 0xFF703030, 0.004F);
+                drawIconCentered(collector, pose, frame, icon("arrow-up"), .895F, top, .92F, top + .028F, 0xFFCCCCCC, 0.006F, 0.4F);
+                drawIconCentered(collector, pose, frame, icon("arrow-down"), .895F, top + .032F, .92F, bottom, 0xFFCCCCCC, 0.006F, 0.4F);
+                drawIconCentered(collector, pose, frame, icon("skip-previous"), .92F, top, .945F, top + .028F, 0xFFCCCCCC, 0.006F, 0.4F);
+                drawIconCentered(collector, pose, frame, icon("skip-next"), .92F, top + .032F, .945F, bottom, 0xFFCCCCCC, 0.006F, 0.4F);
+                drawIconCentered(collector, pose, frame, icon("close"), .945F, top, .97F, bottom, 0xFFFFAAAA, 0.006F, 0.45F);
             }
         }
     }
 
-    private static void drawCover(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
-                                  ClientChannelPlaybackSnapshot snapshot) {
-        MtvMediaMetadata metadata = MtvMediaMetadataCache.getInstance().cached(snapshot.mediaUrl());
+    private static void drawCover(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame, MtvMediaMetadata metadata) {
         // Fixed 16:9 frame (0.224 x 0.126 world units) so common video covers fill it;
         // the image is contain-fitted inside so other ratios never distort.
-        quad(collector, pose, camera, screen, .02F, .075F, .16F, .215F, 0xFF333333);
+        quad(collector, pose, frame, .02F, .075F, .16F, .215F, 0xFF333333);
         if (metadata == null) return;
-        Identifier textureId = MtvWorldUiCoverTextures.texture(metadata.coverUrl());
-        if (textureId == null) return;
-        MtvMediaCover cover = MtvMediaCoverCache.getInstance().cached(metadata.coverUrl());
-        if (cover == null || cover.status() != MtvMediaCover.Status.RESOLVED) return;
+        MtvWorldUiCoverTextures.CoverTexture coverTexture = MtvWorldUiCoverTextures.coverTexture(metadata.coverUrl());
+        if (coverTexture == null) return;
         // Image sits on a higher z than the frame so its edge never z-fights the backdrop.
-        drawCoverContained(collector, pose, camera, screen, textureId, cover, .02F, .075F, .16F, .215F, 0.004F);
+        drawCoverContained(collector, pose, frame, coverTexture, .02F, .075F, .16F, .215F, 0.004F);
     }
 
-    private static void drawPlaylistCover(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
-                                          String mediaUrl, float left, float top, float right, float bottom) {
-        MtvMediaMetadata metadata = MtvMediaMetadataCache.getInstance().cached(mediaUrl);
-        quadZ(collector, pose, camera, screen, left, top, right, bottom, 0xFF414141, 0.004F);
+    private static void drawPlaylistCover(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
+                                          MtvMediaMetadata metadata, float left, float top, float right, float bottom) {
+        quadZ(collector, pose, frame, left, top, right, bottom, 0xFF414141, 0.004F);
         if (metadata == null) return;
-        Identifier textureId = MtvWorldUiCoverTextures.texture(metadata.coverUrl());
-        if (textureId == null) return;
-        MtvMediaCover cover = MtvMediaCoverCache.getInstance().cached(metadata.coverUrl());
-        if (cover == null || cover.status() != MtvMediaCover.Status.RESOLVED) return;
+        MtvWorldUiCoverTextures.CoverTexture coverTexture = MtvWorldUiCoverTextures.coverTexture(metadata.coverUrl());
+        if (coverTexture == null) return;
         // Higher z than the frame keeps the contain-fit image's edge from z-fighting the backdrop.
-        drawCoverContained(collector, pose, camera, screen, textureId, cover, left, top, right, bottom, 0.006F);
+        drawCoverContained(collector, pose, frame, coverTexture, left, top, right, bottom, 0.006F);
     }
 
     /** Draws a cover image as large as possible inside the fixed frame while keeping its aspect ratio. */
-    private static void drawCoverContained(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
-                                           Identifier textureId, MtvMediaCover cover, float left, float bottom, float right, float top, float z) {
+    private static void drawCoverContained(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
+                                           MtvWorldUiCoverTextures.CoverTexture cover, float left, float bottom, float right, float top, float z) {
+        WorldUiScreenRaycast.Screen screen = frame.screen;
         float frameWidth = (right - left) * screen.width();
         float frameHeight = (top - bottom) * screen.height();
         float imageAspect = cover.width() <= 0 || cover.height() <= 0
@@ -369,26 +393,25 @@ public final class WorldUiRenderer {
         float dv = imageHeight / screen.height();
         float cu = (left + right) * 0.5F;
         float cv = (bottom + top) * 0.5F;
-        texturedQuadColor(collector, pose, camera, screen, textureId,
+        texturedQuadColor(collector, pose, frame, cover.textureId(),
                 cu - du * 0.5F, cv - dv * 0.5F, cu + du * 0.5F, cv + dv * 0.5F, 0xFFFFFFFF, z);
     }
 
-    private static void drawMetadataText(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
-                                         String mediaUrl, float u, float v, float scale, int color, int maxChars) {
-        MtvMediaMetadata metadata = MtvMediaMetadataCache.getInstance().cached(mediaUrl);
+    private static void drawMetadataText(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
+                                         MtvMediaMetadata metadata, float u, float v, float scale, int color, int maxChars) {
         if (metadata != null && metadata.status() == MtvMediaMetadata.Status.RESOLVED) {
-            drawText(collector, pose, camera, screen, truncate(metadata.title(), maxChars), u, v, scale, color);
+            drawText(collector, pose, frame, truncate(metadata.title(), maxChars), u, v, scale, color);
         }
     }
 
-    private static void drawText(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawText(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                  String value, float u, float v, float scale, int color) {
         if (value == null || value.isBlank()) return;
-        Vector3f origin = point(screen, u, v, 0.006F);
+        Vector3f origin = point(frame, u, v, 0.006F);
         pose.pushPose();
         pose.translate(origin.x, origin.y, origin.z);
-        pose.mulPose(textRotation(screen));
-        float poseScale = textScale(screen, scale);
+        pose.mulPose(frame.textRotation());
+        float poseScale = textScale(frame.screen, scale);
         pose.scale(poseScale, poseScale, poseScale);
         // order(1) is required for world text: without it the batch is drawn under
         // the level geometry and ends up invisible. Param order: ..., light, color.
@@ -404,20 +427,20 @@ public final class WorldUiRenderer {
     }
 
     /** Draws a value on a dark pill sized to the text, so it stays readable over the video. */
-    private static void drawLabel(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawLabel(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                   String value, float u, float v, float scale, int textColor, int pillColor, float z) {
         if (value == null || value.isBlank()) return;
-        TextExtent extent = textExtent(Minecraft.getInstance().font, screen, value, scale);
-        quadZ(collector, pose, camera, screen, u - 0.004F, v - extent.heightV() * 0.5F, u + extent.widthU() + 0.004F, v + extent.heightV() * 1.5F, pillColor, z);
-        drawText(collector, pose, camera, screen, value, u, v, scale, textColor);
+        TextExtent extent = textExtent(Minecraft.getInstance().font, frame.screen, value, scale);
+        quadZ(collector, pose, frame, u - 0.004F, v - extent.heightV() * 0.5F, u + extent.widthU() + 0.004F, v + extent.heightV() * 1.5F, pillColor, z);
+        drawText(collector, pose, frame, value, u, v, scale, textColor);
     }
 
     /** Draws a value horizontally and vertically centered at (cu, cv). */
-    private static void drawCenteredText(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawCenteredText(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                          String value, float cu, float cv, float scale, int color) {
         if (value == null || value.isBlank()) return;
-        TextExtent extent = textExtent(Minecraft.getInstance().font, screen, value, scale);
-        drawText(collector, pose, camera, screen, value, cu - extent.widthU() * 0.5F, cv - extent.heightV() * 0.5F, scale, color);
+        TextExtent extent = textExtent(Minecraft.getInstance().font, frame.screen, value, scale);
+        drawText(collector, pose, frame, value, cu - extent.widthU() * 0.5F, cv - extent.heightV() * 0.5F, scale, color);
     }
 
     /** The drawn width/height of a world text in normalized screen units. */
@@ -461,23 +484,23 @@ public final class WorldUiRenderer {
     /** Centered tooltip anchor for the hovered control; left-panel pills sit right of their bar, transport pills above their button. */
     private static float[] tooltipAnchor(WorldUiHit hit) {
         return switch (hit.kind()) {
-            case SPEED -> new float[] { .20F, .785F };
-            case PREVIOUS -> new float[] { .30F, .785F };
-            case TOGGLE_PAUSE -> new float[] { .40F, .785F };
-            case NEXT -> new float[] { .50F, .785F };
-            case QUEUE -> new float[] { .60F, .785F };
-            case MUTE -> new float[] { .70F, .785F };
-            case TOGGLE -> new float[] { .80F, .785F };
-            case ADD_MEDIA -> new float[] { .89F, .115F };
-            case BRIGHTNESS -> new float[] { .14F, .44F };
-            case VOLUME -> new float[] { .19F, .44F };
-            case DANMAKU -> new float[] { .19F, .64F };
+            case SPEED -> ANCHOR_SPEED;
+            case PREVIOUS -> ANCHOR_PREVIOUS;
+            case TOGGLE_PAUSE -> ANCHOR_TOGGLE_PAUSE;
+            case NEXT -> ANCHOR_NEXT;
+            case QUEUE -> ANCHOR_QUEUE;
+            case MUTE -> ANCHOR_MUTE;
+            case TOGGLE -> ANCHOR_TOGGLE;
+            case ADD_MEDIA -> ANCHOR_ADD_MEDIA;
+            case BRIGHTNESS -> ANCHOR_BRIGHTNESS;
+            case VOLUME -> ANCHOR_VOLUME;
+            case DANMAKU -> ANCHOR_DANMAKU;
             default -> null;
         };
     }
 
     /** A small opaque pill with the control's localized name, shown while hovering a control. */
-    private static void drawTooltip(SubmitNodeCollector collector, PoseStack pose, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void drawTooltip(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                     WorldUiHit hit, ClientChannelPlaybackSnapshot snapshot) {
         String key = tooltipKey(hit, snapshot);
         if (key == null) return;
@@ -485,13 +508,13 @@ public final class WorldUiRenderer {
         if (anchor == null) return;
         String value = Component.translatable(key).getString();
         if (value == null || value.isBlank()) return;
-        TextExtent extent = textExtent(Minecraft.getInstance().font, screen, value, TOOLTIP_SCALE);
+        TextExtent extent = textExtent(Minecraft.getInstance().font, frame.screen, value, TOOLTIP_SCALE);
         float cu = anchor[0], cv = anchor[1];
         float halfW = extent.widthU() * 0.5F;
         float halfH = extent.heightV() * 0.5F;
-        quadZ(collector, pose, camera, screen, cu - halfW - 0.006F, cv - halfH - 0.004F, cu + halfW + 0.006F, cv + halfH + 0.004F, 0xFF141414, 0.006F);
+        quadZ(collector, pose, frame, cu - halfW - 0.006F, cv - halfH - 0.004F, cu + halfW + 0.006F, cv + halfH + 0.004F, 0xFF141414, 0.006F);
         // submitText's y is the text top, so top-align it to the pill's top edge.
-        drawText(collector, pose, camera, screen, value, cu - halfW, cv - halfH, TOOLTIP_SCALE, 0xFFD0D0D0);
+        drawText(collector, pose, frame, value, cu - halfW, cv - halfH, TOOLTIP_SCALE, 0xFFD0D0D0);
     }
 
     /** The brightness slider drives the screen light level directly, so the screen
@@ -503,10 +526,18 @@ public final class WorldUiRenderer {
 
     /** Localized playback status overlay, replacing core's built-in Chinese text. */
     private static final java.util.EnumMap<PlaybackState, String> STATUS_TEXT = new java.util.EnumMap<>(PlaybackState.class);
+    private static String statusTextLanguage;
 
     private static String localizedStatus(PlaybackState state) {
         if (state == null) {
             return null;
+        }
+        var mc = Minecraft.getInstance();
+        String currentLanguage = mc != null && mc.getLanguageManager() != null
+                ? mc.getLanguageManager().getSelected() : null;
+        if (!Objects.equals(currentLanguage, statusTextLanguage)) {
+            STATUS_TEXT.clear();
+            statusTextLanguage = currentLanguage;
         }
         String cached = STATUS_TEXT.get(state);
         if (cached != null) {
@@ -553,16 +584,16 @@ public final class WorldUiRenderer {
         return snapshot.resolvedDurationUs();
     }
 
-    private static void quad(SubmitNodeCollector collector, PoseStack poseStack, Vec3 camera, WorldUiScreenRaycast.Screen screen, float left, float bottom, float right, float top, int color) {
-        texturedQuadColor(collector, poseStack, camera, screen, WHITE_TEXTURE, left, bottom, right, top, color, 0.002F);
+    private static void quad(SubmitNodeCollector collector, PoseStack poseStack, PlaneFrame frame, float left, float bottom, float right, float top, int color) {
+        texturedQuadColor(collector, poseStack, frame, WHITE_TEXTURE, left, bottom, right, top, color, 0.002F);
     }
 
-    private static void texturedQuadColor(SubmitNodeCollector collector, PoseStack poseStack, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void texturedQuadColor(SubmitNodeCollector collector, PoseStack poseStack, PlaneFrame frame,
                                           Identifier textureId, float left, float bottom, float right, float top, int color, float z) {
         // point()'s v grows downward on screen, so the "bottom" edge (a, b) is visually
         // the upper edge. Map the texture's top row (v=0) there, otherwise every texture
         // (icons, covers) renders vertically flipped.
-        Vector3f a = point(screen, left, bottom, z), b = point(screen, right, bottom, z), c = point(screen, right, top, z), d = point(screen, left, top, z);
+        Vector3f a = point(frame, left, bottom, z), b = point(frame, right, bottom, z), c = point(frame, right, top, z), d = point(frame, left, top, z);
         // Submitted at order(1) so the controls paint after the order(0) video layer
         // regardless of distance sorting. Vertices are local to the plane centre, which
         // drawControls already translated into camera space, so no camera subtraction here.
@@ -574,23 +605,22 @@ public final class WorldUiRenderer {
         });
     }
 
-    private static Vector3f point(WorldUiScreenRaycast.Screen screen, float u, float v) {
-        return point(screen, u, v, 0.002F);
-    }
-
-    private static Vector3f point(WorldUiScreenRaycast.Screen screen, float u, float v, float z) {
+    private static Vector3f point(PlaneFrame frame, float u, float v, float z) {
         // Local coordinate relative to the plane centre; drawControls has already translated
         // the pose there. Offset toward the viewer (right × up is the video front face) so
         // controls sort in front of the translucent video quad. Distinct z layers keep
         // overlapping UI elements from z-fighting.
-        var normal = new Vector3f(screen.right()).cross(screen.up()).normalize().mul(z);
-        return new Vector3f().fma((u - .5F) * screen.width(), screen.right()).fma((.5F - v) * screen.height(), screen.up()).add(normal);
+        WorldUiScreenRaycast.Screen screen = frame.screen;
+        return new Vector3f()
+                .fma((u - .5F) * screen.width(), screen.right())
+                .fma((.5F - v) * screen.height(), screen.up())
+                .fma(z, frame.normal);
     }
 
     /** Like {@link #quad} but on a dedicated z layer to avoid z-fighting with lower UI. */
-    private static void quadZ(SubmitNodeCollector collector, PoseStack poseStack, Vec3 camera, WorldUiScreenRaycast.Screen screen,
+    private static void quadZ(SubmitNodeCollector collector, PoseStack poseStack, PlaneFrame frame,
                               float left, float bottom, float right, float top, int color, float z) {
-        texturedQuadColor(collector, poseStack, camera, screen, WHITE_TEXTURE, left, bottom, right, top, color, z);
+        texturedQuadColor(collector, poseStack, frame, WHITE_TEXTURE, left, bottom, right, top, color, z);
     }
 
     private static void uiVertex(VertexConsumer vertex, PoseStack.Pose pose, float x, float y, float z, int color, float u, float v) {
@@ -600,5 +630,24 @@ public final class WorldUiRenderer {
                 .setOverlay(OverlayTexture.NO_OVERLAY)
                 .setLight(15728880)
                 .setNormal(pose, 0.0F, 0.0F, 1.0F);
+    }
+
+    /** Per-screen precomputed plane normal and text orientation, avoiding hundreds of vector ops per frame. */
+    private static final class PlaneFrame {
+        final WorldUiScreenRaycast.Screen screen;
+        final Vector3f normal;
+        private Quaternionf textRotation;
+
+        PlaneFrame(WorldUiScreenRaycast.Screen screen) {
+            this.screen = screen;
+            this.normal = new Vector3f(screen.right()).cross(screen.up()).normalize();
+        }
+
+        Quaternionf textRotation() {
+            if (textRotation == null) {
+                textRotation = WorldUiRenderer.textRotation(screen);
+            }
+            return textRotation;
+        }
     }
 }

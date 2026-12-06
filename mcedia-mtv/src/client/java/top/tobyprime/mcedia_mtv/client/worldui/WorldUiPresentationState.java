@@ -75,6 +75,15 @@ public final class WorldUiPresentationState {
         return sameScreen(target, expandedTarget);
     }
 
+    public WorldUiInteractionState.Target expandedTarget() {
+        return expandedTarget;
+    }
+
+    /** Fast check used on the render hot path to skip screens when no UI is visible anywhere. */
+    public boolean hasAnyVisibleTarget() {
+        return expandedTarget != null || hoveredTarget != null || (fadeTarget != null && hoverFade > 0.0F);
+    }
+
     public boolean shouldRender(WorldUiInteractionState.Target target) {
         if (target == null) {
             return false;

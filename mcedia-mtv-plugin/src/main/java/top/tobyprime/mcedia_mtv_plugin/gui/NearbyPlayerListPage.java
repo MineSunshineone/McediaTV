@@ -35,10 +35,17 @@ public class NearbyPlayerListPage extends GuiPage {
                     for (int i = 0; i < MtvGui.PUBLIC_CHANNEL_SLOTS.length && start + i < results.size(); i++) {
                         int slot = MtvGui.PUBLIC_CHANNEL_SLOTS[i];
                         var snapshot = results.get(start + i);
-                        double dist = Math.sqrt(origin.distanceSquared(snapshot.toLocation()));
+                        var targetLoc = snapshot.toLocation();
+                        String distText;
+                        if (targetLoc != null && origin.getWorld() != null && targetLoc.getWorld() != null
+                                && origin.getWorld().getUID().equals(targetLoc.getWorld().getUID())) {
+                            distText = (int) Math.sqrt(origin.distanceSquared(targetLoc)) + "m";
+                        } else {
+                            distText = "?";
+                        }
                         inv.setItem(slot, item(Material.ITEM_FRAME,
                                 snapshot.getName(),
-                                "距离: " + (int) dist + "m",
+                                "距离: " + distText,
                                 "频道: " + context.manager().getChannelService().resolveBinding(snapshot).channelId(),
                                 "点击打开控制页"));
                         entry.putState(MtvGui.NEARBY_SLOT_UUID_PREFIX + slot, snapshot.getUuid().toString());

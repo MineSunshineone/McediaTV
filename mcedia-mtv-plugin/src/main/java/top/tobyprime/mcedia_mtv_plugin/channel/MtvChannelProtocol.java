@@ -359,7 +359,7 @@ public final class MtvChannelProtocol {
     }
 
     public static WorldUiPlaylistPage decodePlaylistPage(byte[] message) {
-        if (message.length > MAX_PLAYLIST_PAGE_BYTES) {
+        if (message == null || message.length > MAX_PLAYLIST_PAGE_BYTES) {
             throw invalidPacket("playlist page", "encoded length exceeds " + MAX_PLAYLIST_PAGE_BYTES + " bytes");
         }
         return readPlaylistPage(new FriendlyByteBuf(Unpooled.wrappedBuffer(message)));
@@ -718,8 +718,12 @@ public final class MtvChannelProtocol {
 
 
     private static byte[] toBytes(FriendlyByteBuf buffer) {
-        byte[] bytes = new byte[buffer.readableBytes()];
-        buffer.readBytes(bytes);
-        return bytes;
+        try {
+            byte[] bytes = new byte[buffer.readableBytes()];
+            buffer.readBytes(bytes);
+            return bytes;
+        } finally {
+            buffer.release();
+        }
     }
 }

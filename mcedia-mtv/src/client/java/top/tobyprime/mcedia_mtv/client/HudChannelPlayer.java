@@ -14,7 +14,7 @@ import top.tobyprime.mcedia_mtv.client.channel.ClientChannelSession;
 public final class HudChannelPlayer {
     private static final Logger LOGGER = LoggerFactory.getLogger(HudChannelPlayer.class);
     private static final HudChannelPlayer INSTANCE = new HudChannelPlayer();
-    private static final long HIDE_DELAY_MS = 3_000L;
+    private static final long HIDE_DELAY_NS = 3_000_000_000L;
 
     private @Nullable HudScreenPeripheral hudScreen;
     private @Nullable HudSpeakerPeripheral hudSpeakerLeft;
@@ -23,8 +23,9 @@ public final class HudChannelPlayer {
     private @Nullable ClientChannelSession channelSession;
     private @Nullable Integer cachedHostId;
 
-    /** 0 = playing, >0 = counting down to hide, <0 = already hidden */
-    private long nonPlayingSinceMs;
+    private boolean nonPlayingCountdownActive;
+    private boolean hudScreenHidden;
+    private long nonPlayingSinceNs;
 
     private boolean screenEnabled;
     private int screenX;
@@ -104,16 +105,19 @@ public final class HudChannelPlayer {
         }
         var snapshot = channelSession.getSnapshot();
         if (snapshot != null && snapshot.isPlaying()) {
-            if (nonPlayingSinceMs < 0) {
+            if (hudScreenHidden) {
                 setScreenOnHost(true);
+                hudScreenHidden = false;
             }
-            nonPlayingSinceMs = 0;
-        } else {
-            if (nonPlayingSinceMs == 0) {
-                nonPlayingSinceMs = System.currentTimeMillis();
-            } else if (nonPlayingSinceMs > 0
-                    && System.currentTimeMillis() - nonPlayingSinceMs >= HIDE_DELAY_MS) {
-                nonPlayingSinceMs = -1;
+            nonPlayingCountdownActive = false;
+        } else if (!hudScreenHidden) {
+            long nowNs = System.nanoTime();
+            if (!nonPlayingCountdownActive) {
+                nonPlayingCountdownActive = true;
+                nonPlayingSinceNs = nowNs;
+            } else if (nowNs - nonPlayingSinceNs >= HIDE_DELAY_NS) {
+                nonPlayingCountdownActive = false;
+                hudScreenHidden = true;
                 setScreenOnHost(false);
             }
         }
@@ -175,13 +179,19 @@ public final class HudChannelPlayer {
         this.hudSpeakerRight = speakerRight;
         this.channelSession = session;
         this.currentChannelId = channelId;
-        this.nonPlayingSinceMs = 0;
+        this.nonPlayingCountdownActive = false;
+        this.hudScreenHidden = false;
+        this.nonPlayingSinceNs = 0;
 
         LOGGER.info("HUD channel player subscribed: channel={}, hostId={}, screenAttached={}",
                 channelId, resolvedHostId, hudScreen != null);
     }
 
     public void unsubscribe() {
+        unsubscribe(true);
+    }
+
+    private void unsubscribe(boolean notifyServer) {
         if (currentChannelId == null) {
             LOGGER.debug("HUD unsubscribe skipped: no current channel");
             return;
@@ -197,7 +207,7 @@ public final class HudChannelPlayer {
             if (hudScreen != null) host.removePeripheral(hudScreen);
             if (hudSpeakerLeft != null) host.removePeripheral(hudSpeakerLeft);
             if (hudSpeakerRight != null) host.removePeripheral(hudSpeakerRight);
-            ClientChannelPlaybackManager.getInstance().detach(channelId);
+            ClientChannelPlaybackManager.getInstance().detach(channelId, notifyServer);
         }
 
         closeSafely(hudScreen);
@@ -209,14 +219,16 @@ public final class HudChannelPlayer {
         hudSpeakerRight = null;
         channelSession = null;
         cachedHostId = null;
-        nonPlayingSinceMs = 0;
+        nonPlayingCountdownActive = false;
+        hudScreenHidden = false;
+        nonPlayingSinceNs = 0;
 
         LOGGER.info("HUD channel player unsubscribed: channel={}", channelId);
     }
 
     public void cleanup() {
         LOGGER.info("HUD cleanup requested: currentChannel={}, sessionPresent={}", currentChannelId, channelSession != null);
-        unsubscribe();
+        unsubscribe(false);
     }
 
     private void attachScreen() {
@@ -241,7 +253,9 @@ public final class HudChannelPlayer {
         channelSession.getHost().removePeripheral(hudScreen);
         closeSafely(hudScreen);
         hudScreen = null;
-        nonPlayingSinceMs = 0;
+        nonPlayingCountdownActive = false;
+        hudScreenHidden = false;
+        nonPlayingSinceNs = 0;
     }
 
     private void setScreenOnHost(boolean attached) {

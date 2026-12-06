@@ -10,4 +10,17 @@ public interface ChannelRepository {
     void delete(String channelId);
 
     Collection<ChannelRuntimeState> list();
+
+    default void applyBatch(Collection<ChannelRuntimeState> saves, Collection<String> deletes) {
+        if (saves != null) {
+            for (var state : saves) {
+                save(state);
+            }
+        }
+        if (deletes != null) {
+            for (var channelId : deletes) {
+                delete(channelId);
+            }
+        }
+    }
 }

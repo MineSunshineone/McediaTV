@@ -51,6 +51,8 @@ def generatedMainJavaDir = file("${buildDir}/generated/versionedSrc/${mcVersion}
 def generatedMainResourcesDir = file("${buildDir}/generated/versionedSrc/${mcVersion}/main/resources")
 def generatedClientJavaDir = file("${buildDir}/generated/versionedSrc/${mcVersion}/client/java")
 def generatedClientResourcesDir = file("${buildDir}/generated/versionedSrc/${mcVersion}/client/resources")
+def generatedTestJavaDir = file("${buildDir}/generated/versionedSrc/${mcVersion}/test/java")
+def generatedTestResourcesDir = file("${buildDir}/generated/versionedSrc/${mcVersion}/test/resources")
 
 def syncVersionedMainSources = tasks.register('syncVersionedMainSources', Sync) {
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
@@ -87,6 +89,23 @@ def syncVersionedClientSources = tasks.register('syncVersionedClientSources', Sy
     }
 }
 
+def syncVersionedTestSources = tasks.register('syncVersionedTestSources', Sync) {
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    into(file("${buildDir}/generated/versionedSrc/${mcVersion}/test"))
+    from(new File(project.projectDir, 'src/test/java')) {
+        into('java')
+    }
+    from(new File(project.projectDir, 'src/test/resources')) {
+        into('resources')
+    }
+    from(new File(moduleRoot, 'src/test/java')) {
+        into('java')
+    }
+    from(new File(moduleRoot, 'src/test/resources')) {
+        into('resources')
+    }
+}
+
 version = moduleProp('mod_version')
 group = moduleProp('maven_group')
 
@@ -118,9 +137,13 @@ loom {
 
 sourceSets.main.java.setSrcDirs([generatedMainJavaDir])
 sourceSets.main.resources.setSrcDirs([generatedMainResourcesDir])
+sourceSets.test.java.setSrcDirs([generatedTestJavaDir])
+sourceSets.test.resources.setSrcDirs([generatedTestResourcesDir])
 if (splitClientSources) {
     sourceSets.client.java.setSrcDirs([generatedClientJavaDir])
     sourceSets.client.resources.setSrcDirs([generatedClientResourcesDir])
+    sourceSets.test.compileClasspath += sourceSets.client.output + sourceSets.client.compileClasspath
+    sourceSets.test.runtimeClasspath += sourceSets.client.output + sourceSets.client.runtimeClasspath
 }
 
 tasks.named('compileJava') {
@@ -128,6 +151,12 @@ tasks.named('compileJava') {
 }
 tasks.named('processResources') {
     dependsOn(syncVersionedMainSources)
+}
+tasks.named('compileTestJava') {
+    dependsOn(syncVersionedTestSources)
+}
+tasks.named('processTestResources') {
+    dependsOn(syncVersionedTestSources)
 }
 if (splitClientSources) {
     tasks.named('compileClientJava') {
@@ -176,6 +205,10 @@ dependencies {
 
     compileOnly "org.jspecify:jspecify:1.0.0"
 
+    testImplementation platform('org.junit:junit-bom:5.12.2')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+
     switch (moduleName) {
         case 'mcedia-mtv':
             if (allInOne) {
@@ -190,6 +223,11 @@ dependencies {
         default:
             throw new GradleException("Unsupported Fabric module: ${moduleName}")
     }
+}
+
+tasks.withType(Test).configureEach {
+    useJUnitPlatform()
+    javaLauncher.set(targetJavaLauncher)
 }
 
 processResources {

@@ -48,10 +48,12 @@ public final class WorldUiScreenRaycast {
         double ny = rz * ux - rx * uz;
         double nz = rx * uy - ry * ux;
 
-        Vector3d rel = origin.sub(screen.center(), new Vector3d());
-        double ox = rel.x * rx + rel.y * ry + rel.z * rz;
-        double oy = rel.x * ux + rel.y * uy + rel.z * uz;
-        double oz = rel.x * nx + rel.y * ny + rel.z * nz;
+        double relX = origin.x - screen.center().x;
+        double relY = origin.y - screen.center().y;
+        double relZ = origin.z - screen.center().z;
+        double ox = relX * rx + relY * ry + relZ * rz;
+        double oy = relX * ux + relY * uy + relZ * uz;
+        double oz = relX * nx + relY * ny + relZ * nz;
         double dx = direction.x * rx + direction.y * ry + direction.z * rz;
         double dy = direction.x * ux + direction.y * uy + direction.z * uz;
         double dz = direction.x * nx + direction.y * ny + direction.z * nz;

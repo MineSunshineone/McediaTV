@@ -8,9 +8,12 @@ import top.tobyprime.mcedia_mtv_plugin.util.MediaUrlNormalizer;
 
 import org.bukkit.entity.Player;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -19,26 +22,44 @@ import java.util.function.Function;
 
 public final class MtvChannelService {
     private static final Logger LOGGER = LoggerFactory.getLogger(MtvChannelService.class);
+    private static final long DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS = 2_000L;
+    private static final long DEFAULT_WRITE_COALESCE_MS = 50L;
 
     private final MtvPlayerManager manager;
     private final Map<String, ChannelRuntimeState> channelStates = new ConcurrentHashMap<>();
-    private final Map<UUID, MtvChannelBinding> entityBindings = new ConcurrentHashMap<>();
     private final AudienceSessionManager audienceSessionManager = new AudienceSessionManager();
     private final ChannelRepository repository;
+    private final AsyncWriteBehind writeBehind;
+    private volatile boolean allStatesLoaded;
+    private volatile boolean closed;
     private volatile Consumer<String> changeListener = channelId -> {};
     private volatile Consumer<String> playlistChangeListener = channelId -> {};
     private volatile Consumer<String> removeListener = channelId -> {};
 
     public MtvChannelService(MtvPlayerManager manager) {
+        this(manager, createRepository(manager), true, DEFAULT_WRITE_COALESCE_MS, DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS);
+    }
+
+    MtvChannelService(MtvPlayerManager manager, ChannelRepository repository, boolean asyncPersistence) {
+        this(manager, repository, asyncPersistence, DEFAULT_WRITE_COALESCE_MS, DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS);
+    }
+
+    MtvChannelService(MtvPlayerManager manager, ChannelRepository repository, boolean asyncPersistence,
+                      long coalesceMs, long shutdownFlushTimeoutMs) {
         this.manager = manager;
-        ChannelRepository repo;
+        this.repository = repository;
+        this.writeBehind = asyncPersistence
+                ? new AsyncWriteBehind(repository, coalesceMs, shutdownFlushTimeoutMs)
+                : null;
+    }
+
+    private static ChannelRepository createRepository(MtvPlayerManager manager) {
         try {
-            repo = new SqLiteChannelRepository(manager.getPlugin());
+            return new SqLiteChannelRepository(manager.getPlugin());
         } catch (Exception e) {
             LOGGER.error("Failed to initialize SQLite repository, falling back to filesystem", e);
-            repo = new FileSystemChannelRepository(manager.getPlugin());
+            return new FileSystemChannelRepository(manager.getPlugin());
         }
-        this.repository = repo;
     }
 
     public void loadPersistedStates() {
@@ -48,7 +69,9 @@ public final class MtvChannelService {
                 loaded++;
             }
         }
-        LOGGER.info("Loaded MTV channel states from filesystem: count={}", loaded);
+        allStatesLoaded = true;
+        String backend = repository instanceof SqLiteChannelRepository ? "SQLite" : "filesystem";
+        LOGGER.info("Loaded MTV channel states from {}: count={}", backend, loaded);
     }
 
     public void setChangeListener(Consumer<String> changeListener) {
@@ -68,27 +91,90 @@ public final class MtvChannelService {
         if (binding == null) {
             binding = MtvChannelBinding.self();
         }
-        var runtimeBinding = binding.resolveRuntime(player.getUuid());
-        entityBindings.put(player.getUuid(), runtimeBinding);
-        return runtimeBinding;
+        return binding.resolveRuntime(player.getUuid());
     }
 
     public boolean mutatePlayback(String channelId, Function<ChannelRuntimeState, Boolean> mutation) {
+        if (closed) {
+            return false;
+        }
         var state = ensureChannelState(channelId);
         if (state == null) {
             return false;
         }
-        var previousPlaylist = List.copyOf(state.getPlaylist());
-        int previousCursor = state.getNormalizedPlaylistCursor();
-        ChannelPlayOrderMode previousPlayOrder = state.getPlayOrderMode();
-        boolean changed = Boolean.TRUE.equals(mutation.apply(state));
-        if (!changed) {
+        boolean playlistChanged;
+        ChannelRuntimeState snapshotToPersist;
+        synchronized (state) {
+            var previousPlaylist = List.copyOf(state.getPlaylist());
+            int previousCursor = state.getNormalizedPlaylistCursor();
+            ChannelPlayOrderMode previousPlayOrder = state.getPlayOrderMode();
+            boolean changed = Boolean.TRUE.equals(mutation.apply(state));
+            if (!changed) {
+                return false;
+            }
+            state.touch();
+            playlistChanged = playlistMetadataChanged(state, previousPlaylist, previousCursor, previousPlayOrder);
+            snapshotToPersist = state.copy();
+        }
+        enqueuePersist(snapshotToPersist);
+        onChannelChanged(channelId);
+        if (playlistChanged) {
+            playlistChangeListener.accept(channelId);
+        }
+        return true;
+    }
+
+    /** Atomically transitions a LOADING channel to PLAYING if revision still matches. */
+    public boolean tryStartLoadedChannel(String channelId, long expectedRevision, long nowMs) {
+        if (closed) {
             return false;
         }
-        state.touch();
-        persistState(state);
+        var state = getChannelState(channelId);
+        if (state == null) {
+            return false;
+        }
+        ChannelRuntimeState snapshotToPersist;
+        synchronized (state) {
+            if (state.getRevision() != expectedRevision
+                    || state.getPlayState().getState() != ChannelPlaybackStatus.LOADING) {
+                return false;
+            }
+            ChannelTimelineCalculator.play(state.getPlayState(), nowMs);
+            state.touch();
+            snapshotToPersist = state.copy();
+        }
+        enqueuePersist(snapshotToPersist);
         onChannelChanged(channelId);
-        if (playlistMetadataChanged(state, previousPlaylist, previousCursor, previousPlayOrder)) {
+        return true;
+    }
+
+    /** Atomically advances or pauses a completed channel if revision still matches and notifies playlist listeners. */
+    public boolean tryAdvanceOrPauseCompletedChannel(String channelId, long expectedRevision, long resolvedDurationMs, long nowMs) {
+        if (closed) {
+            return false;
+        }
+        var state = getChannelState(channelId);
+        if (state == null) {
+            return false;
+        }
+        boolean playlistChanged;
+        ChannelRuntimeState snapshotToPersist;
+        synchronized (state) {
+            if (state.getRevision() != expectedRevision || state.isPaused()) {
+                return false;
+            }
+            var previousPlaylist = List.copyOf(state.getPlaylist());
+            int previousCursor = state.getNormalizedPlaylistCursor();
+            ChannelPlayOrderMode previousPlayOrder = state.getPlayOrderMode();
+            state.setDurationMs(Math.max(0L, resolvedDurationMs));
+            ChannelPlaylistAdvancer.advanceOrPause(state, nowMs);
+            state.touch();
+            playlistChanged = playlistMetadataChanged(state, previousPlaylist, previousCursor, previousPlayOrder);
+            snapshotToPersist = state.copy();
+        }
+        enqueuePersist(snapshotToPersist);
+        onChannelChanged(channelId);
+        if (playlistChanged) {
             playlistChangeListener.accept(channelId);
         }
         return true;
@@ -344,7 +430,7 @@ public final class MtvChannelService {
     }
 
     public ChannelRuntimeState createPublicChannel(Player player, String channelName, String description) {
-        if (player == null || !player.hasPermission("mtv.channel.create")) {
+        if (closed || player == null || !player.hasPermission("mtv.channel.create")) {
             return null;
         }
         String normalizedName = channelName == null ? "" : channelName.trim();
@@ -359,24 +445,34 @@ public final class MtvChannelService {
         state.setDescription(description == null ? "" : description.trim());
         state.setDiscoverable(true);
         state.setCreatedAtMs(System.currentTimeMillis());
-        persistState(state);
         channelStates.put(channelId, state);
+        persistState(state);
         return state;
     }
 
     public List<ChannelRuntimeState> searchPublicChannels(String query, UUID creatorUuid, boolean ownOnly, PublicChannelSort sort) {
-        String normalized = query == null ? "" : query.trim().toLowerCase();
-        var candidates = channelStates.values().stream()
-                .filter(ChannelRuntimeState::isPublicChannel)
-                .filter(state -> !ownOnly || (creatorUuid != null && creatorUuid.toString().equals(state.getCreatorUuid())))
-                .filter(state -> normalized.isBlank()
-                        || state.getChannelName().toLowerCase().contains(normalized)
-                        || state.getDescription().toLowerCase().contains(normalized)
-                        || state.getCreatorName().toLowerCase().contains(normalized))
-                .toList();
+        String normalized = query == null ? "" : query.trim().toLowerCase(Locale.ROOT);
+        String creatorUuidStr = creatorUuid == null ? null : creatorUuid.toString();
+        var candidates = new ArrayList<ChannelRuntimeState>();
+        for (var state : channelStates.values()) {
+            if (!state.isPublicChannel()) {
+                continue;
+            }
+            if (ownOnly && (creatorUuidStr == null || !creatorUuidStr.equals(state.getCreatorUuid()))) {
+                continue;
+            }
+            if (!normalized.isBlank()
+                    && !state.getChannelName().toLowerCase(Locale.ROOT).contains(normalized)
+                    && !state.getDescription().toLowerCase(Locale.ROOT).contains(normalized)
+                    && !state.getCreatorName().toLowerCase(Locale.ROOT).contains(normalized)) {
+                continue;
+            }
+            candidates.add(state);
+        }
 
+        PublicChannelSort resolvedSort = sort == null ? PublicChannelSort.RELEVANCE : sort;
         Comparator<ChannelRuntimeState> comparator;
-        switch (sort) {
+        switch (resolvedSort) {
             case CREATED_NEWEST:
                 comparator = Comparator.comparingLong(ChannelRuntimeState::getCreatedAtMs).reversed();
                 break;
@@ -384,9 +480,14 @@ public final class MtvChannelService {
                 comparator = Comparator.comparingLong(ChannelRuntimeState::getCreatedAtMs);
                 break;
             case MOST_VIEWERS:
+                long nowMs = System.currentTimeMillis();
+                var counts = new HashMap<String, Integer>(candidates.size());
+                for (var candidate : candidates) {
+                    counts.put(candidate.getChannelId(), audienceSessionManager.countAudience(candidate.getChannelId(), nowMs));
+                }
                 comparator = Comparator
                         .<ChannelRuntimeState, Integer>comparing(
-                                state -> audienceSessionManager.countAudience(state.getChannelId()))
+                                state -> counts.getOrDefault(state.getChannelId(), 0))
                         .reversed()
                         .thenComparing(ChannelRuntimeState::getChannelName, String.CASE_INSENSITIVE_ORDER);
                 break;
@@ -400,17 +501,12 @@ public final class MtvChannelService {
                         .thenComparing(ChannelRuntimeState::getChannelName, String.CASE_INSENSITIVE_ORDER);
                 break;
         }
-        return candidates.stream().sorted(comparator).toList();
+        candidates.sort(comparator);
+        return candidates;
     }
 
     public ChannelRuntimeState getPublicChannel(String channelId) {
-        var state = getChannelState(channelId);
-        if (state == null) {
-            state = repository.load(channelId);
-            if (state != null) {
-                channelStates.put(channelId, state);
-            }
-        }
+        var state = ensureChannelState(channelId);
         return state != null && state.isPublicChannel() ? state : null;
     }
 
@@ -437,12 +533,15 @@ public final class MtvChannelService {
     }
 
     public boolean deletePublicChannel(Player player, String channelId) {
+        if (closed) {
+            return false;
+        }
         var state = getPublicChannel(channelId);
         if (state == null || !canManagePublicChannel(player, state)) {
             return false;
         }
         channelStates.remove(channelId);
-        repository.delete(channelId);
+        enqueueDelete(channelId);
         removeListener.accept(channelId);
         audienceSessionManager.invalidateChannel(channelId);
         return true;
@@ -506,16 +605,23 @@ public final class MtvChannelService {
     }
 
     private boolean mutatePublicChannel(Player player, String channelId, Function<ChannelRuntimeState, Boolean> mutation) {
+        if (closed) {
+            return false;
+        }
         var state = getPublicChannel(channelId);
         if (state == null || !canManagePublicChannel(player, state)) {
             return false;
         }
-        boolean changed = Boolean.TRUE.equals(mutation.apply(state));
-        if (!changed) {
-            return false;
+        ChannelRuntimeState snapshotToPersist;
+        synchronized (state) {
+            boolean changed = Boolean.TRUE.equals(mutation.apply(state));
+            if (!changed) {
+                return false;
+            }
+            state.touch();
+            snapshotToPersist = state.copy();
         }
-        state.touch();
-        persistState(state);
+        enqueuePersist(snapshotToPersist);
         onChannelChanged(channelId);
         return true;
     }
@@ -584,7 +690,36 @@ public final class MtvChannelService {
     }
 
     public void persistState(ChannelRuntimeState state) {
-        repository.save(state);
+        if (closed || state == null) {
+            return;
+        }
+        ChannelRuntimeState snapshot;
+        synchronized (state) {
+            snapshot = state.copy();
+        }
+        enqueuePersist(snapshot);
+    }
+
+    private void enqueuePersist(ChannelRuntimeState snapshot) {
+        if (closed || snapshot == null || snapshot.getChannelId() == null || snapshot.getChannelId().isBlank()) {
+            return;
+        }
+        if (writeBehind != null) {
+            writeBehind.enqueueSave(snapshot);
+        } else {
+            repository.save(snapshot);
+        }
+    }
+
+    private void enqueueDelete(String channelId) {
+        if (closed || channelId == null || channelId.isBlank()) {
+            return;
+        }
+        if (writeBehind != null) {
+            writeBehind.enqueueDelete(channelId);
+        } else {
+            repository.delete(channelId);
+        }
     }
 
     public void onChannelChanged(String channelId) {
@@ -600,13 +735,13 @@ public final class MtvChannelService {
 
     public ChannelRuntimeState ensureChannelState(String channelId) {
         var state = getChannelState(channelId);
-        if (state != null) {
+        if (state != null || allStatesLoaded || closed || channelId == null || channelId.isBlank()) {
             return state;
         }
         var persisted = repository.load(channelId);
         if (persisted != null) {
-            channelStates.put(channelId, persisted);
-            return persisted;
+            var existing = channelStates.putIfAbsent(channelId, persisted);
+            return existing != null ? existing : persisted;
         }
         return null;
     }
@@ -644,23 +779,169 @@ public final class MtvChannelService {
         if (entityUuid == null) {
             return;
         }
-        entityBindings.remove(entityUuid);
 
         // Self channel state was created in createSelfChannelState when the
         // entity was created — always clean it up regardless of cached binding.
         String channelId = MtvChannelBinding.runtimeSelfChannelId(entityUuid);
         channelStates.remove(channelId);
-        repository.delete(channelId);
+        enqueueDelete(channelId);
         removeListener.accept(channelId);
         audienceSessionManager.invalidateChannel(channelId);
     }
 
     public void shutdown() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         setChangeListener(null);
         setPlaylistChangeListener(null);
         setRemoveListener(null);
+        if (writeBehind != null) {
+            writeBehind.shutdown();
+        }
         audienceSessionManager.clear();
-        entityBindings.clear();
         channelStates.clear();
+    }
+
+    /**
+     * Single-threaded daemon write-behind queue that coalesces rapid channel state
+     * mutations into batched repository transactions off the server tick thread,
+     * and flushes with a strict bounded timeout on shutdown so it can never trigger
+     * a server watchdog timeout.
+     */
+    private static final class AsyncWriteBehind {
+        private static final Object DELETE_TOMBSTONE = new Object();
+
+        private final ChannelRepository repository;
+        private final long coalesceMs;
+        private final long shutdownFlushTimeoutMs;
+        private final Object lock = new Object();
+        private final Map<String, Object> pending = new HashMap<>();
+        private Thread worker;
+        private boolean stopping;
+
+        AsyncWriteBehind(ChannelRepository repository, long coalesceMs, long shutdownFlushTimeoutMs) {
+            this.repository = repository;
+            this.coalesceMs = Math.max(0L, coalesceMs);
+            this.shutdownFlushTimeoutMs = Math.max(1L, shutdownFlushTimeoutMs);
+        }
+
+        void enqueueSave(ChannelRuntimeState snapshot) {
+            synchronized (lock) {
+                if (stopping) {
+                    return;
+                }
+                pending.put(snapshot.getChannelId(), snapshot);
+                ensureWorkerStartedLocked();
+                lock.notifyAll();
+            }
+        }
+
+        void enqueueDelete(String channelId) {
+            synchronized (lock) {
+                if (stopping) {
+                    return;
+                }
+                pending.put(channelId, DELETE_TOMBSTONE);
+                ensureWorkerStartedLocked();
+                lock.notifyAll();
+            }
+        }
+
+        void shutdown() {
+            Thread threadToJoin;
+            synchronized (lock) {
+                stopping = true;
+                threadToJoin = worker;
+                lock.notifyAll();
+            }
+            if (threadToJoin == null) {
+                return;
+            }
+            try {
+                threadToJoin.join(shutdownFlushTimeoutMs);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (threadToJoin.isAlive()) {
+                LOGGER.warn("MTV async persistence writer did not finish within {}ms during shutdown; interrupting daemon writer",
+                        shutdownFlushTimeoutMs);
+                threadToJoin.interrupt();
+            }
+        }
+
+        private void ensureWorkerStartedLocked() {
+            if (worker != null) {
+                return;
+            }
+            Thread t = new Thread(this::runLoop, "mcedia-mtv-db-writer");
+            t.setDaemon(true);
+            worker = t;
+            t.start();
+        }
+
+        private void runLoop() {
+            while (true) {
+                List<ChannelRuntimeState> saves;
+                List<String> deletes;
+                synchronized (lock) {
+                    while (pending.isEmpty() && !stopping) {
+                        try {
+                            lock.wait();
+                        } catch (InterruptedException e) {
+                            if (stopping) {
+                                break;
+                            }
+                        }
+                    }
+                    if (!stopping && coalesceMs > 0L && !pending.isEmpty()) {
+                        long deadline = System.nanoTime() + coalesceMs * 1_000_000L;
+                        while (!stopping) {
+                            long remainingNs = deadline - System.nanoTime();
+                            if (remainingNs <= 0L) {
+                                break;
+                            }
+                            long ms = remainingNs / 1_000_000L;
+                            int ns = (int) (remainingNs % 1_000_000L);
+                            try {
+                                lock.wait(ms, ns);
+                            } catch (InterruptedException e) {
+                                break;
+                            }
+                        }
+                    }
+                    if (pending.isEmpty()) {
+                        if (stopping) {
+                            return;
+                        }
+                        continue;
+                    }
+                    saves = new ArrayList<>();
+                    deletes = new ArrayList<>();
+                    for (var entry : pending.entrySet()) {
+                        if (entry.getValue() == DELETE_TOMBSTONE) {
+                            deletes.add(entry.getKey());
+                        } else {
+                            saves.add((ChannelRuntimeState) entry.getValue());
+                        }
+                    }
+                    pending.clear();
+                }
+
+                try {
+                    repository.applyBatch(saves, deletes);
+                } catch (Exception e) {
+                    LOGGER.warn("Failed to flush MTV channel persistence batch: saves={}, deletes={}",
+                            saves.size(), deletes.size(), e);
+                }
+
+                synchronized (lock) {
+                    if (stopping && pending.isEmpty()) {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }

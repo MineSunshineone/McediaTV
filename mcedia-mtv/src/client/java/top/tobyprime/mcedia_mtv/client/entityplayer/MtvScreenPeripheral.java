@@ -110,11 +110,17 @@ public final class MtvScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     }
 
     public @Nullable MediaTextureImpl getTexture() {
-        if (host == null) {
+        var currentHost = host;
+        if (currentHost == null) {
             return null;
         }
-        var texture = host.getTexture();
-        return texture instanceof MediaTextureImpl impl ? impl : null;
+        try {
+            var texture = currentHost.getTexture();
+            return texture instanceof MediaTextureImpl impl ? impl : null;
+        } catch (IllegalStateException ignored) {
+            // Host is closing or closed while a render pass still holds a snapshot of this peripheral.
+            return null;
+        }
     }
 
     public PlayerScreenDanmakuSession getDanmakuSession() {

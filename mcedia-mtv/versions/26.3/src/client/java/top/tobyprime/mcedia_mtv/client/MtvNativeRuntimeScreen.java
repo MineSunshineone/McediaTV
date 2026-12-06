@@ -8,7 +8,7 @@ import net.minecraft.network.chat.Component;
 import top.tobyprime.mcedia.runtime.NativeRuntime;
 
 public final class MtvNativeRuntimeScreen extends Screen {
-    private String status = "mcedia_mtv.native_runtime.ready";
+    private volatile String status = "mcedia_mtv.native_runtime.ready";
 
     private MtvNativeRuntimeScreen() { super(Component.translatable("mcedia_mtv.native_runtime.title")); }
 
@@ -21,13 +21,20 @@ public final class MtvNativeRuntimeScreen extends Screen {
         addRenderableWidget(Button.builder(Component.translatable("mcedia_mtv.native_runtime.download"), button -> {
             button.active = false;
             status = "mcedia_mtv.native_runtime.downloading";
-            NativeRuntime.downloadAsync().thenAccept(state -> {
-                status = state == NativeRuntime.State.READY ? "mcedia_mtv.native_runtime.success" : "mcedia_mtv.native_runtime.failed";
-                if (minecraft != null) minecraft.execute(() -> button.active = state != NativeRuntime.State.DOWNLOADING);
+            NativeRuntime.downloadAsync().whenComplete((state, error) -> {
+                if (error != null || state != NativeRuntime.State.READY) {
+                    status = "mcedia_mtv.native_runtime.failed";
+                } else {
+                    status = "mcedia_mtv.native_runtime.success";
+                }
+                var mc = minecraft;
+                boolean enable = error != null || state != NativeRuntime.State.DOWNLOADING;
+                if (mc != null) mc.execute(() -> button.active = enable);
             });
         }).bounds(left, height / 2 + 25, 300, 20).build());
-        addRenderableWidget(Button.builder(Component.translatable("mcedia_mtv.native_runtime.close"), button -> minecraft.gui.setScreen(null))
-                .bounds(left, height / 2 + 52, 300, 20).build());
+        addRenderableWidget(Button.builder(Component.translatable("mcedia_mtv.native_runtime.close"), button -> {
+            if (minecraft != null) minecraft.gui.setScreen(null);
+        }).bounds(left, height / 2 + 52, 300, 20).build());
     }
 
     @Override public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float partialTick) {

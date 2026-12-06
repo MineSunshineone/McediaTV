@@ -25,7 +25,17 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
     private static final Gson GSON = new Gson();
     private static final Type PLAYLIST_TYPE = new TypeToken<List<ChannelPlaylistItem>>() {}.getType();
 
+    private static final String UPSERT_SQL = """
+            INSERT OR REPLACE INTO channel_states
+                (channel_id, channel_type, revision, duration_ms, playlist_cursor,
+                 play_order_mode, creator_name, creator_uuid, channel_name, description,
+                 discoverable, public_control, created_at_ms, updated_at_ms,
+                 play_state, playlist)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """;
+
     private final Connection connection;
+    private volatile boolean closed;
 
     /** Constructor for tests — accepts a pre-configured (e.g. in-memory) connection. */
     SqLiteChannelRepository(Connection connection) throws SQLException {
@@ -45,8 +55,10 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
         }
         this.connection = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
         try (var stmt = connection.createStatement()) {
+            stmt.execute("PRAGMA busy_timeout=3000");
             stmt.execute("PRAGMA journal_mode=WAL");
             stmt.execute("PRAGMA synchronous=NORMAL");
+            stmt.execute("PRAGMA temp_store=MEMORY");
         }
         createTable();
     }
@@ -79,7 +91,7 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
 
     @Override
     public synchronized ChannelRuntimeState load(String channelId) {
-        if (channelId == null || channelId.isBlank()) {
+        if (closed || channelId == null || channelId.isBlank()) {
             return null;
         }
         var sql = "SELECT * FROM channel_states WHERE channel_id = ?";
@@ -98,34 +110,11 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
 
     @Override
     public synchronized void save(ChannelRuntimeState state) {
-        if (state == null || state.getChannelId() == null || state.getChannelId().isBlank()) {
+        if (closed || state == null || state.getChannelId() == null || state.getChannelId().isBlank()) {
             return;
         }
-        var sql = """
-                INSERT OR REPLACE INTO channel_states
-                    (channel_id, channel_type, revision, duration_ms, playlist_cursor,
-                     play_order_mode, creator_name, creator_uuid, channel_name, description,
-                     discoverable, public_control, created_at_ms, updated_at_ms,
-                     play_state, playlist)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """;
-        try (var stmt = connection.prepareStatement(sql)) {
-            stmt.setString(1, state.getChannelId());
-            stmt.setString(2, state.getChannelType().name());
-            stmt.setLong(3, state.getRevision());
-            stmt.setLong(4, state.getDurationMs());
-            stmt.setInt(5, state.getPlaylistCursor());
-            stmt.setString(6, state.getPlayOrderMode().name());
-            stmt.setString(7, state.getCreatorName());
-            stmt.setString(8, state.getCreatorUuid());
-            stmt.setString(9, state.getChannelName());
-            stmt.setString(10, state.getDescription());
-            stmt.setInt(11, state.isDiscoverable() ? 1 : 0);
-            stmt.setInt(12, state.isPublicControl() ? 1 : 0);
-            stmt.setLong(13, state.getCreatedAtMs());
-            stmt.setLong(14, state.getUpdatedAtMs());
-            stmt.setString(15, GSON.toJson(state.getPlayState()));
-            stmt.setString(16, GSON.toJson(state.getPlaylist()));
+        try (var stmt = connection.prepareStatement(UPSERT_SQL)) {
+            bindState(stmt, state);
             stmt.executeUpdate();
         } catch (SQLException e) {
             LOGGER.warn("Failed to save MTV channel state: channel={}", state.getChannelId(), e);
@@ -134,7 +123,7 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
 
     @Override
     public synchronized void delete(String channelId) {
-        if (channelId == null || channelId.isBlank()) {
+        if (closed || channelId == null || channelId.isBlank()) {
             return;
         }
         var sql = "DELETE FROM channel_states WHERE channel_id = ?";
@@ -147,8 +136,76 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
     }
 
     @Override
+    public synchronized void applyBatch(Collection<ChannelRuntimeState> saves, Collection<String> deletes) {
+        if (closed) {
+            return;
+        }
+        boolean hasSaves = saves != null && !saves.isEmpty();
+        boolean hasDeletes = deletes != null && !deletes.isEmpty();
+        if (!hasSaves && !hasDeletes) {
+            return;
+        }
+        boolean previousAutoCommit = true;
+        try {
+            previousAutoCommit = connection.getAutoCommit();
+            connection.setAutoCommit(false);
+            if (hasSaves) {
+                try (var stmt = connection.prepareStatement(UPSERT_SQL)) {
+                    int count = 0;
+                    for (var state : saves) {
+                        if (state == null || state.getChannelId() == null || state.getChannelId().isBlank()) {
+                            continue;
+                        }
+                        bindState(stmt, state);
+                        stmt.addBatch();
+                        count++;
+                    }
+                    if (count > 0) {
+                        stmt.executeBatch();
+                    }
+                }
+            }
+            if (hasDeletes) {
+                try (var stmt = connection.prepareStatement("DELETE FROM channel_states WHERE channel_id = ?")) {
+                    int count = 0;
+                    for (var channelId : deletes) {
+                        if (channelId == null || channelId.isBlank()) {
+                            continue;
+                        }
+                        stmt.setString(1, channelId);
+                        stmt.addBatch();
+                        count++;
+                    }
+                    if (count > 0) {
+                        stmt.executeBatch();
+                    }
+                }
+            }
+            connection.commit();
+        } catch (SQLException e) {
+            try {
+                connection.rollback();
+            } catch (SQLException rollbackError) {
+                LOGGER.warn("Failed to rollback MTV channel batch write", rollbackError);
+            }
+            LOGGER.warn("Failed to apply MTV channel batch write: saves={}, deletes={}",
+                    hasSaves ? saves.size() : 0, hasDeletes ? deletes.size() : 0, e);
+        } finally {
+            try {
+                if (!connection.isClosed()) {
+                    connection.setAutoCommit(previousAutoCommit);
+                }
+            } catch (SQLException ignored) {
+            }
+        }
+    }
+
+    @Override
     public synchronized Collection<ChannelRuntimeState> list() {
         var states = new ArrayList<ChannelRuntimeState>();
+        if (closed) {
+            return states;
+        }
         var sql = "SELECT * FROM channel_states";
         try (var stmt = connection.prepareStatement(sql);
              var rs = stmt.executeQuery()) {
@@ -166,9 +223,37 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
 
     @Override
     public synchronized void close() throws SQLException {
+        if (closed) {
+            return;
+        }
+        closed = true;
         if (connection != null && !connection.isClosed()) {
+            try (var stmt = connection.createStatement()) {
+                // Non-blocking passive checkpoint avoids stalling shutdown on busy WAL files.
+                stmt.execute("PRAGMA wal_checkpoint(PASSIVE)");
+            } catch (SQLException ignored) {
+            }
             connection.close();
         }
+    }
+
+    private static void bindState(PreparedStatement stmt, ChannelRuntimeState state) throws SQLException {
+        stmt.setString(1, state.getChannelId());
+        stmt.setString(2, state.getChannelType().name());
+        stmt.setLong(3, state.getRevision());
+        stmt.setLong(4, state.getDurationMs());
+        stmt.setInt(5, state.getPlaylistCursor());
+        stmt.setString(6, state.getPlayOrderMode().name());
+        stmt.setString(7, state.getCreatorName());
+        stmt.setString(8, state.getCreatorUuid());
+        stmt.setString(9, state.getChannelName());
+        stmt.setString(10, state.getDescription());
+        stmt.setInt(11, state.isDiscoverable() ? 1 : 0);
+        stmt.setInt(12, state.isPublicControl() ? 1 : 0);
+        stmt.setLong(13, state.getCreatedAtMs());
+        stmt.setLong(14, state.getUpdatedAtMs());
+        stmt.setString(15, GSON.toJson(state.getPlayState()));
+        stmt.setString(16, GSON.toJson(state.getPlaylist()));
     }
 
     private ChannelRuntimeState mapRow(ResultSet rs) throws SQLException {
@@ -189,6 +274,7 @@ public final class SqLiteChannelRepository implements ChannelRepository, AutoClo
         state.setDiscoverable(rs.getInt("discoverable") != 0);
         state.setPublicControl(rs.getInt("public_control") != 0);
         state.setCreatedAtMs(rs.getLong("created_at_ms"));
+        state.setUpdatedAtMs(rs.getLong("updated_at_ms"));
 
         // Deserialize play_state
         var playStateJson = rs.getString("play_state");

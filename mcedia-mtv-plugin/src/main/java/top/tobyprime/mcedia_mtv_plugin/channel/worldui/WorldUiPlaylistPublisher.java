@@ -21,30 +21,43 @@ public final class WorldUiPlaylistPublisher {
     }
 
     public void publishManifest(String channelId) {
-        if (channelId == null || channelId.isBlank()) {
+        if (channelId == null || channelId.isBlank() || !plugin.isEnabled()) {
+            return;
+        }
+        var subscribers = channelService.getAudienceSessionManager().getSubscriberIds(channelId);
+        if (subscribers.isEmpty()) {
             return;
         }
         ChannelRuntimeState state = channelService.getChannelState(channelId);
         if (state == null) {
             return;
         }
-        byte[] message = MtvChannelProtocol.encodePlaylistManifest(toManifest(state));
-        for (Player player : Bukkit.getOnlinePlayers()) {
-            if (channelService.getAudienceSessionManager().isSubscribed(player.getUniqueId(), channelId)) {
+        WorldUiPlaylistManifest manifest;
+        synchronized (state) {
+            manifest = toManifest(state);
+        }
+        byte[] message = MtvChannelProtocol.encodePlaylistManifest(manifest);
+        for (var playerId : subscribers) {
+            Player player = Bukkit.getPlayer(playerId);
+            if (player != null) {
                 send(player, MtvChannelProtocol.CHANNEL_PLAYLIST_MANIFEST, message, "playlist manifest");
             }
         }
     }
 
     public void publishPage(Player player, String channelId, int offset) {
-        if (player == null || channelId == null || channelId.isBlank()) {
+        if (player == null || channelId == null || channelId.isBlank() || !plugin.isEnabled()) {
             return;
         }
         ChannelRuntimeState state = channelService.ensureChannelState(channelId);
         if (state == null || !channelService.getAudienceSessionManager().isSubscribed(player.getUniqueId(), channelId)) {
             return;
         }
-        byte[] message = MtvChannelProtocol.encodePlaylistPage(PlaylistPageEncoder.encodePage(state, offset));
+        WorldUiPlaylistPage page;
+        synchronized (state) {
+            page = PlaylistPageEncoder.encodePage(state, offset);
+        }
+        byte[] message = MtvChannelProtocol.encodePlaylistPage(page);
         send(player, MtvChannelProtocol.CHANNEL_PLAYLIST_PAGE, message, "playlist page");
     }
 
@@ -59,7 +72,13 @@ public final class WorldUiPlaylistPublisher {
     }
 
     private void send(Player player, String channel, byte[] message, String action) {
+        if (!plugin.isEnabled()) {
+            return;
+        }
         player.getScheduler().run(plugin, task -> {
+            if (!plugin.isEnabled()) {
+                return;
+            }
             try {
                 player.sendPluginMessage(plugin, channel, message);
             } catch (Exception e) {

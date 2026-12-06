@@ -1,8 +1,8 @@
 package top.tobyprime.mcedia_mtv_plugin.gui;
 
-import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A single entry in the navigation history — represents one page visit
@@ -22,7 +22,14 @@ public class PageEntry {
         this.type = type;
         this.entityUuid = entityUuid;
         this.peripheralId = peripheralId;
-        this.state = state != null ? new HashMap<>(state) : new HashMap<>();
+        this.state = new ConcurrentHashMap<>();
+        if (state != null) {
+            for (var entry : state.entrySet()) {
+                if (entry.getKey() != null && entry.getValue() != null) {
+                    this.state.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
     }
 
     public PageEntry(MtvGui.GuiType type) {
@@ -45,6 +52,13 @@ public class PageEntry {
     }
 
     public void putState(String key, String value) {
-        state.put(key, value);
+        if (key == null) {
+            return;
+        }
+        if (value == null) {
+            state.remove(key);
+        } else {
+            state.put(key, value);
+        }
     }
 }

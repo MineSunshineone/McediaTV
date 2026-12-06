@@ -138,6 +138,14 @@ public class GuiPageContext {
     }
 
     public void delay(Player player, Runnable task) {
-        player.getScheduler().run(gui.getPlugin(), scheduledTask -> task.run(), null);
+        if (gui.isClosed() || !gui.getPlugin().isEnabled() || player == null || task == null) {
+            return;
+        }
+        player.getScheduler().run(gui.getPlugin(), scheduledTask -> {
+            if (gui.isClosed() || !gui.getPlugin().isEnabled()) {
+                return;
+            }
+            task.run();
+        }, null);
     }
 }
