@@ -63,6 +63,8 @@ public final class MtvWorldUiInputHook {
             if (controlState != null) {
                 INTERACTION.setMasterVolume(controlState.masterVolume());
                 INTERACTION.setDanmakuVisible(controlState.danmakuVisible());
+            } else {
+                INTERACTION.setDanmakuVisible(selection.danmakuVisible());
             }
             WorldUiPlaylistCache.getInstance().manifest(selection.target().channelId()).ifPresent(m -> INTERACTION.setPlayOrderMode(m.playOrderMode()));
         }
@@ -160,7 +162,8 @@ public final class MtvWorldUiInputHook {
                         new WorldUiInteractionState.Target(screen.mtvUuid(), screen.screenId(), screen.channelId(), snapshot.revision()),
                         hit.u(),
                         hit.v(),
-                        snapshot.resolvedDurationUs()
+                        snapshot.resolvedDurationUs(),
+                        screen.peripheral().isDanmakuVisible()
                 );
             }
         }
@@ -241,5 +244,5 @@ public final class MtvWorldUiInputHook {
                 || kind == WorldUiHit.Kind.MOVE_UP || kind == WorldUiHit.Kind.MOVE_DOWN;
     }
 
-    private record Selection(WorldUiInteractionState.Target target, float u, float v, long durationUs) { }
+    private record Selection(WorldUiInteractionState.Target target, float u, float v, long durationUs, boolean danmakuVisible) { }
 }

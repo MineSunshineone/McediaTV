@@ -36,6 +36,7 @@ public final class MtvScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     private Vec3 position = Vec3.ZERO;
     private float screenWidth = 1.0F;
     private float screenHeight = 1.0F;
+    private @Nullable AABB cachedBounds;
     private int minBrightness = 8;
     private ScreenFillMode fillMode = ScreenFillMode.KEEP_ASPECT_COVER;
     private @Nullable Identifier backgroundTextureId = Identifier.fromNamespaceAndPath("mcedia", "textures/gui/idle_screen.png");
@@ -57,15 +58,25 @@ public final class MtvScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     }
 
     public void setPosition(Vec3 position) {
-        this.position = position;
+        if (!this.position.equals(position)) {
+            this.position = position;
+            this.cachedBounds = null;
+        }
     }
 
     public void setPos(double x, double y, double z) {
-        this.position = new Vec3(x, y, z);
+        if (this.position.x != x || this.position.y != y || this.position.z != z) {
+            this.position = new Vec3(x, y, z);
+            this.cachedBounds = null;
+        }
     }
 
     public Quaternionf getWorldRotation() {
         return new Quaternionf(worldRotation);
+    }
+
+    public void copyWorldRotationTo(Quaternionf target) {
+        target.set(worldRotation);
     }
 
     public void setWorldRotation(Quaternionf rotation) {
@@ -81,8 +92,13 @@ public final class MtvScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     }
 
     public void setScreenSize(float width, float height) {
-        screenWidth = Math.max(width, MIN_SIZE);
-        screenHeight = Math.max(height, MIN_SIZE);
+        float clampedW = Math.max(width, MIN_SIZE);
+        float clampedH = Math.max(height, MIN_SIZE);
+        if (screenWidth != clampedW || screenHeight != clampedH) {
+            screenWidth = clampedW;
+            screenHeight = clampedH;
+            cachedBounds = null;
+        }
     }
 
     public ScreenFillMode getFillMode() {
@@ -159,15 +175,20 @@ public final class MtvScreenPeripheral implements MediaPlayerPeripheral, AutoClo
     }
 
     public AABB getBoundingBox() {
-        double halfWidth = screenWidth * 0.5F;
-        return new AABB(
-                position.x - halfWidth,
-                position.y,
-                position.z - halfWidth,
-                position.x + halfWidth,
-                position.y + screenHeight,
-                position.z + halfWidth
-        );
+        AABB bounds = cachedBounds;
+        if (bounds == null) {
+            double halfWidth = screenWidth * 0.5F;
+            bounds = new AABB(
+                    position.x - halfWidth,
+                    position.y,
+                    position.z - halfWidth,
+                    position.x + halfWidth,
+                    position.y + screenHeight,
+                    position.z + halfWidth
+            );
+            cachedBounds = bounds;
+        }
+        return bounds;
     }
 
     @Override

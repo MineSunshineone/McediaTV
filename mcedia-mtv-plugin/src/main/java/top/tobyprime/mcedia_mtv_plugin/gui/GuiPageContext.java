@@ -2,6 +2,7 @@ package top.tobyprime.mcedia_mtv_plugin.gui;
 
 import org.bukkit.entity.Player;
 import org.bukkit.plugin.java.JavaPlugin;
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.channel.HudBindingService;
 import top.tobyprime.mcedia_mtv_plugin.controller.MtvPeripheralController;
 import top.tobyprime.mcedia_mtv_plugin.controller.MtvPlaybackController;
@@ -51,6 +52,10 @@ public class GuiPageContext {
 
     public HudBindingService hudBinding() {
         return gui.getHudBinding();
+    }
+
+    public BilibiliMultiPartService multiPartService() {
+        return gui.getMultiPartService();
     }
 
     // ─────────────────────────────────────────────────────────

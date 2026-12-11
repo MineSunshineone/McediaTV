@@ -91,7 +91,8 @@ public final class WorldUiRenderer {
         state.danmakuVisible = peripheral.isDanmakuVisible();
         state.progressBarVisible = peripheral.isProgressBarVisible();
         PlaybackState playbackState = peripheral.getPlaybackState();
-        state.statusText = localizedStatus(playbackState);
+        boolean buffering = state.media != null && state.media.isBuffering();
+        state.statusText = localizedStatus(playbackState, buffering);
         state.playbackState = playbackState;
         state.errorMessage = peripheral.getErrorMessage();
         if (state.media != null) {
@@ -157,13 +158,13 @@ public final class WorldUiRenderer {
             WorldUiControlState controlState = WorldUiControlStateCache.getInstance().state(screen.mtvUuid(), screen.screenId());
             float volume = controlState == null ? 1.0F : controlState.masterVolume();
             drawLeftPanel(collector, pose, frame,
-                    controlState == null ? 8 : controlState.brightness(),
+                    controlState == null ? screen.peripheral().getMinBrightness() : controlState.brightness(),
                     volume,
-                    controlState == null || controlState.danmakuVisible(),
+                    controlState == null ? screen.peripheral().isDanmakuVisible() : controlState.danmakuVisible(),
                     hovered);
             drawProgress(collector, pose, frame, media);
             drawTransport(collector, pose, frame, hovered);
-            drawControlLabels(collector, pose, frame, media, snapshot, volume);
+            drawControlLabels(collector, pose, frame, media, screen.peripheral().getPlaybackState(), snapshot, volume);
             if (WorldUiLayout.showsDetails(plane.width(), plane.height())) {
                 drawCover(collector, pose, frame, currentMetadata);
                 if (PRESENTATION.isPlaylistExpanded()) drawPlaylist(collector, pose, frame, snapshot, hit);
@@ -223,11 +224,19 @@ public final class WorldUiRenderer {
     }
 
     private static void drawControlLabels(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
-                                          MediaPlay media, ClientChannelPlaybackSnapshot snapshot, float volume) {
+                                          MediaPlay media, PlaybackState playbackState, ClientChannelPlaybackSnapshot snapshot, float volume) {
         long durationUs = mediaDurationUs(media, snapshot);
         long positionUs = mediaPositionUs(media, snapshot, durationUs);
         drawLabel(collector, pose, frame, WorldUiPlaybackPresentation.timeLabel(positionUs, durationUs),
                 .03F, .94F, .002F, 0xFFD0D0D0, 0xFF141414, 0.006F);
+        boolean buffering = media != null && media.isBuffering();
+        if (buffering || playbackState == PlaybackState.LOADING) {
+            String status = localizedStatus(playbackState, buffering);
+            if (status != null && !status.isBlank()) {
+                drawRightAlignedLabel(collector, pose, frame, status, .96F, .855F, .0016F,
+                        buffering ? 0xFFFFE082 : 0xFFE0E0E0, 0xFF141414, 0.006F);
+            }
+        }
         drawCenteredText(collector, pose, frame, Math.round(snapshot.speed() * 10.0F) / 10.0F + "x", .20F, .86F, .0018F, 0xFFE0E0E0);
         drawIconCentered(collector, pose, frame, icon("skip-previous"), .26F, .82F, .34F, .90F, 0xFFFFFFFF);
         drawIconCentered(collector, pose, frame, icon(snapshot.paused() ? "play" : "pause"), .36F, .82F, .44F, .90F, 0xFF101010);
@@ -435,6 +444,16 @@ public final class WorldUiRenderer {
         drawText(collector, pose, frame, value, u, v, scale, textColor);
     }
 
+    /** Draws a right-aligned value on a dark pill whose right edge sits at rightU. */
+    private static void drawRightAlignedLabel(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
+                                              String value, float rightU, float v, float scale, int textColor, int pillColor, float z) {
+        if (value == null || value.isBlank()) return;
+        TextExtent extent = textExtent(Minecraft.getInstance().font, frame.screen, value, scale);
+        float u = rightU - extent.widthU();
+        quadZ(collector, pose, frame, u - 0.004F, v - extent.heightV() * 0.5F, rightU + 0.004F, v + extent.heightV() * 1.5F, pillColor, z);
+        drawText(collector, pose, frame, value, u, v, scale, textColor);
+    }
+
     /** Draws a value horizontally and vertically centered at (cu, cv). */
     private static void drawCenteredText(SubmitNodeCollector collector, PoseStack pose, PlaneFrame frame,
                                          String value, float cu, float cv, float scale, int color) {
@@ -525,11 +544,12 @@ public final class WorldUiRenderer {
     }
 
     /** Localized playback status overlay, replacing core's built-in Chinese text. */
-    private static final java.util.EnumMap<PlaybackState, String> STATUS_TEXT = new java.util.EnumMap<>(PlaybackState.class);
+    private static final java.util.Map<String, String> STATUS_TEXT = new java.util.HashMap<>();
     private static String statusTextLanguage;
 
-    private static String localizedStatus(PlaybackState state) {
-        if (state == null) {
+    private static String localizedStatus(PlaybackState state, boolean buffering) {
+        String key = WorldUiPlaybackPresentation.statusTranslationKey(state, buffering);
+        if (key == null) {
             return null;
         }
         var mc = Minecraft.getInstance();
@@ -539,19 +559,13 @@ public final class WorldUiRenderer {
             STATUS_TEXT.clear();
             statusTextLanguage = currentLanguage;
         }
-        String cached = STATUS_TEXT.get(state);
+        String cached = STATUS_TEXT.get(key);
         if (cached != null) {
             return cached;
         }
-        String resolved = switch (state) {
-            case LOADING -> Component.translatable("mcedia_mtv.status.loading").getString();
-            case PAUSED -> Component.translatable("mcedia_mtv.status.paused").getString();
-            case ENDED -> Component.translatable("mcedia_mtv.status.ended").getString();
-            case ERROR -> Component.translatable("mcedia_mtv.status.error").getString();
-            default -> null;
-        };
+        String resolved = Component.translatable(key).getString();
         if (resolved != null) {
-            STATUS_TEXT.put(state, resolved);
+            STATUS_TEXT.put(key, resolved);
         }
         return resolved;
     }

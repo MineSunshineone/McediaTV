@@ -155,7 +155,11 @@ public final class WorldUiInteractionState {
                 case SET_PLAY_ORDER -> new WorldUiControlArgument.PlayOrderMode(nextPlayOrderMode());
                 case SPEED -> new WorldUiControlArgument.Scalar(nextSpeed());
                 case MUTE -> new WorldUiControlArgument.Scalar(masterVolume <= 0.0F ? savedVolume : 0.0F);
-                case DANMAKU -> new WorldUiControlArgument.BooleanValue(!danmakuVisible);
+                case DANMAKU -> {
+                    boolean next = !danmakuVisible;
+                    danmakuVisible = next;
+                    yield new WorldUiControlArgument.BooleanValue(next);
+                }
                 default -> WorldUiControlArgument.None.INSTANCE;
             };
             send(target, dragU, dragV, operation, argument);

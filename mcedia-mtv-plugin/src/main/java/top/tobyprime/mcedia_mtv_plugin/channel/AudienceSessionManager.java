@@ -14,7 +14,10 @@ public final class AudienceSessionManager {
     public record AudienceTouch(boolean stateChanged, boolean durationChanged) {
     }
 
-    public record AudienceSummary(long resolvedDurationMs, boolean completed, boolean majorityLoaded, boolean majoritySuspended) {
+    public record AudienceSummary(long resolvedDurationMs, boolean completed, boolean majorityLoaded, boolean majoritySuspended, int activeEligibleCount) {
+        public boolean hasActiveEligible() {
+            return activeEligibleCount > 0;
+        }
     }
 
     public void setActiveTimeoutMs(long activeTimeoutMs) {
@@ -122,10 +125,11 @@ public final class AudienceSessionManager {
     public AudienceSummary summarize(String channelId, long revision, long nowMs) {
         var sessions = sessionsByChannel.get(channelId);
         if (sessions == null || sessions.isEmpty()) {
-            return new AudienceSummary(0L, false, false, false);
+            return new AudienceSummary(0L, false, false, false, 0);
         }
         long resolvedDurationMs = 0L;
         int observed = 0;
+        int activeEligible = 0;
         int matched = 0;
         int loaded = 0;
         int completed = 0;
@@ -150,28 +154,38 @@ public final class AudienceSessionManager {
             if (nowMs - lastHeartbeat > activeTimeoutMs) {
                 continue;
             }
-            if (sessionError || sessionRevision != revision) {
+            boolean sameRevision = sessionRevision == revision;
+            if (sameRevision && sessionError) {
                 continue;
             }
             observed++;
-            resolvedDurationMs = Math.max(resolvedDurationMs, sessionDurationMs);
+            if (sameRevision) {
+                resolvedDurationMs = Math.max(resolvedDurationMs, sessionDurationMs);
+            }
             if (sessionSuspended) {
                 suspended++;
                 continue;
             }
-            matched++;
-            if (sessionLoaded) {
-                loaded++;
-            }
-            if (sessionCompleted) {
-                completed++;
+            // Count every active, non-suspended, non-errored subscriber as eligible for
+            // majorityLoaded even if they have not reported the new revision yet; otherwise
+            // the very first client to report a new revision wins 1-of-1 majority immediately.
+            activeEligible++;
+            if (sameRevision) {
+                matched++;
+                if (sessionLoaded) {
+                    loaded++;
+                }
+                if (sessionCompleted) {
+                    completed++;
+                }
             }
         }
         return new AudienceSummary(
                 resolvedDurationMs,
                 matched > 0 && completed * 2 > matched,
-                matched > 0 && loaded * 2 > matched,
-                observed > 0 && suspended * 2 > observed
+                activeEligible > 0 && loaded * 2 > activeEligible,
+                observed > 0 && suspended * 2 > observed,
+                activeEligible
         );
     }
 

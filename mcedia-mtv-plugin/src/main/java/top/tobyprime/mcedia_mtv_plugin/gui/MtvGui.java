@@ -5,6 +5,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
 import org.bukkit.plugin.java.JavaPlugin;
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.channel.HudBindingService;
 import top.tobyprime.mcedia_mtv_plugin.channel.ChannelRuntimeState;
 import top.tobyprime.mcedia_mtv_plugin.channel.PublicChannelSort;
@@ -44,7 +45,8 @@ public class MtvGui {
         PUBLIC_CHANNEL_CREATE,
         PUBLIC_CHANNEL_MANAGE,
         HUD_MENU,
-        CHANNEL_SELECTOR
+        CHANNEL_SELECTOR,
+        MULTI_PART_SELECT
     }
 
     // ─────────────────────────────────────────────────────────
@@ -107,6 +109,7 @@ public class MtvGui {
     private final MtvPlaybackController playbackController;
     private final MtvPlayerSelector selector;
     private final HudBindingService hudBinding;
+    private final BilibiliMultiPartService multiPartService;
     private final GuiPageContext pageContext;
     private final Map<GuiType, GuiPage> pages = new LinkedHashMap<>();
     private final Map<UUID, NavigationState> playerNavs = new ConcurrentHashMap<>();
@@ -120,13 +123,15 @@ public class MtvGui {
                   MtvPeripheralController controller,
                   MtvPlaybackController playbackController,
                   MtvPlayerSelector selector,
-                  HudBindingService hudBinding) {
+                  HudBindingService hudBinding,
+                  BilibiliMultiPartService multiPartService) {
         this.plugin = plugin;
         this.manager = manager;
         this.controller = controller;
         this.playbackController = playbackController;
         this.selector = selector;
         this.hudBinding = hudBinding;
+        this.multiPartService = multiPartService;
         this.pageContext = new GuiPageContext(this);
 
         registerPage(new MainMenuPage());
@@ -145,6 +150,7 @@ public class MtvGui {
         registerPage(new PublicChannelCreatePage());
         registerPage(new HudMenuPage());
         registerPage(new ChannelSelectorPage());
+        registerPage(new MultiPartSelectPage());
     }
 
     // ─────────────────────────────────────────────────────────
@@ -176,6 +182,32 @@ public class MtvGui {
         GuiPage page = pages.get(entry.getType());
         if (page != null) {
             page.renderFromEntry(player, pageContext, nav, entry);
+        }
+    }
+
+    /** 当客户端上报某 BV 的分 P 列表后，自动刷新正在查看选 P 界面的在线玩家。 */
+    public void refreshPlayersViewingMultiPart(String bvid) {
+        if (closed || bvid == null || bvid.isBlank()) {
+            return;
+        }
+        for (var entry : playerNavs.entrySet()) {
+            var nav = entry.getValue();
+            if (nav == null || nav.getCurrent() == null || nav.getCurrent().getType() != GuiType.MULTI_PART_SELECT) {
+                continue;
+            }
+            Player player = Bukkit.getPlayer(entry.getKey());
+            if (player == null || !player.isOnline()) {
+                continue;
+            }
+            runOnPlayerTask(player, () -> {
+                if (!player.isOnline()) {
+                    return;
+                }
+                var top = player.getOpenInventory().getTopInventory();
+                if (top.getHolder() instanceof MtvHolder holder && holder.getType() == GuiType.MULTI_PART_SELECT) {
+                    refreshCurrentPage(player);
+                }
+            });
         }
     }
 
@@ -382,6 +414,17 @@ public class MtvGui {
         return text.length() > 28 ? text.substring(0, 25) + "..." : text;
     }
 
+    public static String summarizeMediaUrl(String url, BilibiliMultiPartService multiPartService) {
+        if (url == null || url.isBlank()) return "未设置";
+        if (multiPartService != null) {
+            String biliSummary = multiPartService.summarizeBilibiliUrl(url);
+            if (biliSummary != null && !biliSummary.isBlank()) {
+                return summarize(biliSummary);
+            }
+        }
+        return summarize(url);
+    }
+
     public static String formatDurationUs(long us) {
         long totalSec = us / 1_000_000;
         long hours = totalSec / 3600, minutes = (totalSec % 3600) / 60, seconds = totalSec % 60;
@@ -415,6 +458,7 @@ public class MtvGui {
     public MtvPlaybackController getPlaybackController() { return playbackController; }
     public MtvPlayerSelector getSelector()         { return selector; }
     public HudBindingService getHudBinding()       { return hudBinding; }
+    public BilibiliMultiPartService getMultiPartService() { return multiPartService; }
     public boolean isClosed()                      { return closed; }
 
     // ─────────────────────────────────────────────────────────

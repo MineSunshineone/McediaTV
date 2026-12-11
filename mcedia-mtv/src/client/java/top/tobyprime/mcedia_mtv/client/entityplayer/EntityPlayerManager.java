@@ -32,8 +32,12 @@ public final class EntityPlayerManager {
     private static final Object PROBE_CACHE_LOCK = new Object();
     private static final IdentityHashMap<CustomData, Boolean> CUSTOM_DATA_CONFIG_CACHE = new IdentityHashMap<>();
 
+    private static final int SCAN_INTERVAL_IDLE_TICKS = 2;
+    private static final int SCAN_INTERVAL_ACTIVE_TICKS = 5;
+
     private final Map<Display.ItemDisplay, EntityPlayerHandle> activePlayers = new HashMap<>();
     private ClientLevel currentLevel;
+    private int scanTickCounter;
     private boolean initialized;
 
     private record ConfigProbe(boolean emptyItemStack, boolean missingCustomData, boolean missingConfigCompound) {
@@ -95,11 +99,15 @@ public final class EntityPlayerManager {
             clearAll(level != null, "level changed");
             clearProbeCache();
             currentLevel = level;
+            scanTickCounter = 0;
             return;
         }
         if (level == null) return;
 
-        scanForPlayers(level);
+        int scanInterval = activePlayers.isEmpty() ? SCAN_INTERVAL_IDLE_TICKS : SCAN_INTERVAL_ACTIVE_TICKS;
+        if (scanTickCounter++ % scanInterval == 0) {
+            scanForPlayers(level);
+        }
         ClientChannelPlaybackManager.getInstance().onClientTick(client);
 
         var iterator = activePlayers.entrySet().iterator();

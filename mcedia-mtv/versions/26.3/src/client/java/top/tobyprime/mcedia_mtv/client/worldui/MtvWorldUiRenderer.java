@@ -5,6 +5,7 @@ import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.renderer.SubmitNodeCollector;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.phys.Vec3;
+import top.tobyprime.mcedia_core.client.renderer.McediaRenderer;
 import top.tobyprime.mcedia_core.client.renderer.PlayerScreenEntityRenderer;
 import top.tobyprime.mcedia_mtv.client.entityplayer.EntityPlayerManager;
 import top.tobyprime.mcedia_mtv.client.entityplayer.MtvScreenPeripheral;
@@ -32,9 +33,12 @@ public final class MtvWorldUiRenderer {
             var collector = context.submitNodeCollector();
             var pose = context.poseStack();
             var cameraRenderState = context.levelState().cameraRenderState;
+            var frustum = McediaRenderer.get().getCurrentFrustum();
             for (var screen : screens) {
-                if (!screen.peripheral().isAlive()) continue;
-                submitVideoLayer(collector, pose, cameraRenderState, position, screen.peripheral());
+                var peripheral = screen.peripheral();
+                if (!peripheral.isAlive()) continue;
+                if (frustum != null && !peripheral.isVisible(frustum)) continue;
+                submitVideoLayer(collector, pose, cameraRenderState, position, peripheral);
                 WorldUiRenderer.drawControls(collector, pose, position, screen);
             }
         });

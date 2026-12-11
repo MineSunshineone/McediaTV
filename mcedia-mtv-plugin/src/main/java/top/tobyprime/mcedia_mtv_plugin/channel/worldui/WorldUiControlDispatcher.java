@@ -103,13 +103,22 @@ public final class WorldUiControlDispatcher {
                 done.accept(rejected(request, WorldUiControlError.CHANNEL_MISMATCH, revision));
                 return;
             }
-            if (!canControlTargetBinding(player, target, binding)) {
-                done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
-                return;
-            }
-            if (!channelService.canControlChannelPlayback(player, state)) {
-                done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
-                return;
+            if (request.operation().changesChannelRevision()) {
+                if (!canControlTargetBinding(player, target, binding)) {
+                    done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
+                    return;
+                }
+                if (!channelService.canControlChannelPlayback(player, state)) {
+                    done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
+                    return;
+                }
+            } else {
+                // Screen/entity-local controls (danmaku, brightness, master volume) follow MTV player ownership/control policy,
+                // matching ScreenSettingsPage so players watching a read-only public broadcast channel can still toggle danmaku on their own TV.
+                if (!MtvPlayerManager.canControlPlayer(player, target)) {
+                    done.accept(rejected(request, WorldUiControlError.PERMISSION_DENIED, revision));
+                    return;
+                }
             }
             if (request.operation().changesChannelRevision() && request.expectedRevision() != revision) {
                 done.accept(rejected(request, WorldUiControlError.STALE_REVISION, revision));

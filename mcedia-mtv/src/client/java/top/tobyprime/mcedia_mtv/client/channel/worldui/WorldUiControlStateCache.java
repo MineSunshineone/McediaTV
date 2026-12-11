@@ -20,6 +20,21 @@ public final class WorldUiControlStateCache {
         if (state != null) states.put(key(state.mtvUuid(), state.screenId()), state);
     }
 
+    /** Keeps cached per-screen visuals aligned with entity NBT updates (e.g. toggled via chest GUI). */
+    public void syncScreenVisuals(UUID mtvUuid, String screenId, int brightness, boolean danmakuVisible) {
+        if (mtvUuid == null || screenId == null) return;
+        states.computeIfPresent(key(mtvUuid, screenId), (k, existing) -> new WorldUiControlState(
+                existing.mtvUuid(),
+                existing.channelId(),
+                existing.masterVolume(),
+                existing.canControl(),
+                existing.channelRevision(),
+                existing.screenId(),
+                brightness,
+                danmakuVisible
+        ));
+    }
+
     public WorldUiControlState state(UUID mtvUuid, String screenId) {
         return mtvUuid == null || screenId == null ? null : states.get(key(mtvUuid, screenId));
     }

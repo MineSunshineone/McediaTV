@@ -4,6 +4,7 @@ import org.bukkit.entity.Player;
 import top.tobyprime.mcedia_mtv_plugin.channel.MtvChannelService;
 import top.tobyprime.mcedia_mtv_plugin.manager.MtvPlayerManager;
 
+import java.util.List;
 import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -63,6 +64,14 @@ public final class MtvPlaybackController {
 
     public void insertNextAndPlay(UUID uuid, String mediaUrl, Consumer<Boolean> done) {
         updatePlayback(uuid, channelId -> channelService.insertNextAndPlay(channelId, mediaUrl), done);
+    }
+
+    public void switchToPart(UUID uuid, String partUrl, Consumer<Boolean> done) {
+        updatePlayback(uuid, channelId -> channelService.switchToPart(channelId, partUrl), done);
+    }
+
+    public void importPartsAndPlay(UUID uuid, List<String> partUrls, int startIndex, Consumer<Boolean> done) {
+        updatePlayback(uuid, channelId -> channelService.importPartsAndPlay(channelId, partUrls, startIndex), done);
     }
 
     public void prependPlaylistItem(UUID uuid, String mediaUrl, Consumer<Boolean> done) {

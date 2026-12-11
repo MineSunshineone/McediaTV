@@ -2,6 +2,7 @@ package top.tobyprime.mcedia_mtv_plugin.channel;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.manager.MtvPlayerManager;
 import top.tobyprime.mcedia_mtv_plugin.model.ManagedMtvPlayer;
 import top.tobyprime.mcedia_mtv_plugin.util.MediaUrlNormalizer;
@@ -24,12 +25,14 @@ public final class MtvChannelService {
     private static final Logger LOGGER = LoggerFactory.getLogger(MtvChannelService.class);
     private static final long DEFAULT_SHUTDOWN_FLUSH_TIMEOUT_MS = 2_000L;
     private static final long DEFAULT_WRITE_COALESCE_MS = 50L;
+    static final long DEFAULT_LOADING_TIMEOUT_MS = 8_000L;
 
     private final MtvPlayerManager manager;
     private final Map<String, ChannelRuntimeState> channelStates = new ConcurrentHashMap<>();
     private final AudienceSessionManager audienceSessionManager = new AudienceSessionManager();
     private final ChannelRepository repository;
     private final AsyncWriteBehind writeBehind;
+    private volatile long loadingTimeoutMs = DEFAULT_LOADING_TIMEOUT_MS;
     private volatile boolean allStatesLoaded;
     private volatile boolean closed;
     private volatile Consumer<String> changeListener = channelId -> {};
@@ -146,6 +149,52 @@ public final class MtvChannelService {
         enqueuePersist(snapshotToPersist);
         onChannelChanged(channelId);
         return true;
+    }
+
+    public void setLoadingTimeoutMs(long loadingTimeoutMs) {
+        this.loadingTimeoutMs = Math.max(0L, loadingTimeoutMs);
+    }
+
+    public long getLoadingTimeoutMs() {
+        return loadingTimeoutMs;
+    }
+
+    /**
+     * Checks active channels stuck in LOADING and starts any that either now have a loaded
+     * majority (e.g. after a blocking viewer disconnected/expired) or have exceeded the
+     * fallback loading timeout while still having at least one active eligible viewer.
+     */
+    public int advanceLoadingChannels(long nowMs) {
+        if (closed) {
+            return 0;
+        }
+        int started = 0;
+        long timeoutMs = this.loadingTimeoutMs;
+        for (String channelId : audienceSessionManager.getActiveChannelIds(nowMs)) {
+            var state = getChannelState(channelId);
+            if (state == null) {
+                continue;
+            }
+            long revision;
+            long loadingStartedAtMs;
+            synchronized (state) {
+                var playState = state.getPlayState();
+                if (!playState.hasMedia() || playState.getState() != ChannelPlaybackStatus.LOADING) {
+                    continue;
+                }
+                revision = state.getRevision();
+                loadingStartedAtMs = playState.getPlayTimeMs();
+            }
+            var audience = audienceSessionManager.summarize(channelId, revision, nowMs);
+            boolean timedOut = timeoutMs > 0L && nowMs - loadingStartedAtMs >= timeoutMs;
+            if ((audience.majorityLoaded() || (timedOut && audience.hasActiveEligible()))
+                    && tryStartLoadedChannel(channelId, revision, nowMs)) {
+                started++;
+                LOGGER.debug("Started LOADING MTV channel ({}): channel={}, revision={}",
+                        audience.majorityLoaded() ? "majority-loaded" : "loading-timeout", channelId, revision);
+            }
+        }
+        return started;
     }
 
     /** Atomically advances or pauses a completed channel if revision still matches and notifies playlist listeners. */
@@ -390,6 +439,94 @@ public final class MtvChannelService {
             int insertPos = Math.min(cursor + 1, state.getPlaylist().size());
             state.getPlaylist().add(insertPos, item);
             return selectPlaylistIndex(state, insertPos, nowMs);
+        });
+    }
+
+    /**
+     * 切换到 B 站多 P 视频的指定分 P：
+     * 1) 若播放列表中已存在该分 P，则直接跳转至对应索引以保留连播顺序；
+     * 2) 否则若当前播放项属于同一 BV 视频（或单一 b23.tv 短链），原地替换为目标分 P，避免列表堆积；
+     * 3) 否则插入到当前播放项之后并立即播放。
+     */
+    public boolean switchToPart(String channelId, String partUrl) {
+        return mutatePlayback(channelId, state -> {
+            var normalized = MediaUrlNormalizer.normalize(partUrl);
+            if (normalized.isBlank()) {
+                return false;
+            }
+            long nowMs = System.currentTimeMillis();
+            var playlist = state.getPlaylist();
+            for (int i = 0; i < playlist.size(); i++) {
+                String existingUrl = playlist.get(i).mediaUrl();
+                if (normalized.equals(existingUrl) || BilibiliMultiPartService.sameVideoPart(existingUrl, normalized)) {
+                    if (!normalized.equals(existingUrl)) {
+                        playlist.set(i, new ChannelPlaylistItem(normalized));
+                    }
+                    return selectPlaylistIndex(state, i, nowMs);
+                }
+            }
+            if (!playlist.isEmpty()) {
+                int cursor = state.getNormalizedPlaylistCursor();
+                String currentUrl = playlist.get(cursor).mediaUrl();
+                String currentBvid = BilibiliMultiPartService.extractBvid(currentUrl);
+                String targetBvid = BilibiliMultiPartService.extractBvid(normalized);
+                boolean sameBvid = currentBvid != null && currentBvid.equals(targetBvid);
+                boolean singleShortLink = playlist.size() == 1 && BilibiliMultiPartService.isB23ShortUrl(currentUrl);
+                if (sameBvid || singleShortLink) {
+                    playlist.set(cursor, new ChannelPlaylistItem(normalized));
+                    return selectPlaylistIndex(state, cursor, nowMs);
+                }
+            }
+            var item = new ChannelPlaylistItem(normalized);
+            if (playlist.isEmpty()) {
+                playlist.add(item);
+                return selectPlaylistIndex(state, 0, nowMs);
+            }
+            int cursor = state.getNormalizedPlaylistCursor();
+            int insertPos = Math.min(cursor + 1, playlist.size());
+            playlist.add(insertPos, item);
+            return selectPlaylistIndex(state, insertPos, nowMs);
+        });
+    }
+
+    /**
+     * 将多 P 视频的全部分 P 导入当前频道播放列表，并在 CURRENT_ONLY 模式下自动切换为列表顺序连播。
+     * 若当前正在播放目标起始分 P，则保持当前播放进度不中断。
+     */
+    public boolean importPartsAndPlay(String channelId, List<String> partUrls, int startIndex) {
+        return mutatePlayback(channelId, state -> {
+            if (partUrls == null || partUrls.isEmpty()) {
+                return false;
+            }
+            var normalized = new ArrayList<ChannelPlaylistItem>(partUrls.size());
+            for (String url : partUrls) {
+                var value = MediaUrlNormalizer.normalize(url);
+                if (!value.isBlank()) {
+                    normalized.add(new ChannelPlaylistItem(value));
+                }
+            }
+            if (normalized.isEmpty()) {
+                return false;
+            }
+            long nowMs = System.currentTimeMillis();
+            int clampedStart = Math.max(0, Math.min(startIndex, normalized.size() - 1));
+            var targetItem = normalized.get(clampedStart);
+            String currentUrl = state.getPlayState().getMediaUrl();
+            boolean keepCurrentPlayback = state.getPlayState().getState() != ChannelPlaybackStatus.STOPPED
+                    && !currentUrl.isBlank()
+                    && (currentUrl.equals(targetItem.mediaUrl())
+                    || BilibiliMultiPartService.sameVideoPart(currentUrl, targetItem.mediaUrl()));
+
+            state.getPlaylist().clear();
+            state.getPlaylist().addAll(normalized);
+            if (state.getPlayOrderMode() == ChannelPlayOrderMode.CURRENT_ONLY) {
+                state.setPlayOrderMode(ChannelPlayOrderMode.SEQUENTIAL);
+            }
+            if (keepCurrentPlayback) {
+                state.setPlaylistCursor(clampedStart);
+                return true;
+            }
+            return selectPlaylistIndex(state, clampedStart, nowMs);
         });
     }
 
@@ -731,6 +868,27 @@ public final class MtvChannelService {
             return null;
         }
         return channelStates.get(channelId);
+    }
+
+    /** 检查指定 BV 号是否正被当前任意已加载频道的当前媒体或播放列表引用（用于校验客户端分 P 上报）。 */
+    public boolean isBvidReferencedByAnyChannel(String bvid) {
+        if (bvid == null || bvid.isBlank()) {
+            return false;
+        }
+        for (var state : channelStates.values()) {
+            synchronized (state) {
+                String currentUrl = state.getPlayState().getMediaUrl();
+                if (currentUrl.contains(bvid)) {
+                    return true;
+                }
+                for (var item : state.getPlaylist()) {
+                    if (item.mediaUrl().contains(bvid)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     public ChannelRuntimeState ensureChannelState(String channelId) {

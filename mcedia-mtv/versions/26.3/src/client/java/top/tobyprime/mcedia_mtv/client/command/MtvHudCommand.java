@@ -1,6 +1,7 @@
 package top.tobyprime.mcedia_mtv.client.command;
 
 import com.mojang.brigadier.Command;
+import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
@@ -13,21 +14,23 @@ public final class MtvHudCommand {
     }
 
     public static void register() {
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
-            var hud = buildHudCommand();
-            var mcedia = dispatcher.getRoot().getChild("mcedia");
-            if (mcedia != null) {
-                var mtv = mcedia.getChild("mtv");
-                if (mtv != null) {
-                    mtv.addChild(hud.build());
-                } else {
-                    mcedia.addChild(net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal("mtv").then(hud).build());
-                }
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> register(dispatcher));
+    }
+
+    static void register(CommandDispatcher<FabricClientCommandSource> dispatcher) {
+        var hud = buildHudCommand();
+        var mcedia = dispatcher.getRoot().getChild("mcedia");
+        if (mcedia != null) {
+            var mtv = mcedia.getChild("mtv");
+            if (mtv != null) {
+                mtv.addChild(hud.build());
             } else {
-                dispatcher.register(net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal("mcedia")
-                        .then(net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal("mtv").then(hud)));
+                mcedia.addChild(net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal("mtv").then(hud).build());
             }
-        });
+        } else {
+            dispatcher.register(net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal("mcedia")
+                    .then(net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal("mtv").then(hud)));
+        }
     }
 
     private static LiteralArgumentBuilder<FabricClientCommandSource> buildHudCommand() {

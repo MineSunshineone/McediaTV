@@ -14,7 +14,11 @@ import org.slf4j.LoggerFactory;
 import java.util.UUID;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
+import java.util.function.LongSupplier;
 
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.channel.worldui.WorldUiCapabilities;
 import top.tobyprime.mcedia_mtv_plugin.channel.worldui.WorldUiControlDispatcher;
 import top.tobyprime.mcedia_mtv_plugin.channel.worldui.WorldUiControlRequest;
@@ -30,6 +34,12 @@ import top.tobyprime.mcedia_mtv_plugin.manager.MtvPlayerManager;
 
 public final class MtvChannelNetworkService implements PluginMessageListener, Listener {
     private static final Logger LOGGER = LoggerFactory.getLogger(MtvChannelNetworkService.class);
+    static final long ERROR_SYNC_COOLDOWN_MS = 10_000L;
+
+    @FunctionalInterface
+    interface PacketDispatcher {
+        void send(Player player, String channel, byte[] payload, String actionName);
+    }
 
     private final Plugin plugin;
     private final MtvChannelService channelService;
@@ -39,6 +49,12 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
     private final WorldUiWatchRegistry worldUiWatchRegistry = new WorldUiWatchRegistry();
     private final Map<UUID, String> watchedChannelsByMtv = new ConcurrentHashMap<>();
     private final Map<UUID, Map<String, WorldUiControlState>> lastControlStatesByPlayer = new ConcurrentHashMap<>();
+    private final Map<UUID, Map<String, Long>> lastErrorSyncAtByPlayer = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastBiliPartsReportAtByPlayer = new ConcurrentHashMap<>();
+    private volatile BilibiliMultiPartService multiPartService;
+    private final Function<UUID, Player> playerLookup;
+    private final PacketDispatcher packetDispatcher;
+    private final LongSupplier clockMs;
     private volatile boolean closed;
 
     public MtvChannelNetworkService(Plugin plugin, MtvChannelService channelService) {
@@ -52,7 +68,30 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         ));
         this.playlistPublisher = new WorldUiPlaylistPublisher(plugin, channelService);
         this.worldUiControlDispatcher = new WorldUiControlDispatcher(channelService.getManager(), worldUiRateLimiter);
+        this.playerLookup = Bukkit::getPlayer;
+        this.packetDispatcher = (player, channel, payload, actionName) ->
+                runOnPlayer(player, actionName, () -> player.sendPluginMessage(plugin, channel, payload));
+        this.clockMs = System::currentTimeMillis;
         registerChannels();
+    }
+
+    /** Package-private constructor for unit tests without a running Bukkit server. */
+    MtvChannelNetworkService(MtvChannelService channelService,
+                             Function<UUID, Player> playerLookup,
+                             PacketDispatcher packetDispatcher,
+                             LongSupplier clockMs) {
+        this.plugin = null;
+        this.channelService = channelService;
+        this.worldUiRateLimiter = new WorldUiRateLimiter();
+        this.playlistPublisher = null;
+        this.worldUiControlDispatcher = null;
+        this.playerLookup = playerLookup;
+        this.packetDispatcher = packetDispatcher;
+        this.clockMs = clockMs;
+    }
+
+    public void setMultiPartService(BilibiliMultiPartService multiPartService) {
+        this.multiPartService = multiPartService;
     }
 
     private void registerChannels() {
@@ -73,6 +112,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         messenger.registerIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_CONTROL_REQUEST, this);
         messenger.registerIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_WORLD_UI_WATCH, this);
         messenger.registerIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_WORLD_UI_UNWATCH, this);
+        messenger.registerIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_BILIBILI_PARTS_REPORT, this);
     }
 
     public void shutdown() {
@@ -88,6 +128,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         messenger.unregisterIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_CONTROL_REQUEST, this);
         messenger.unregisterIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_WORLD_UI_WATCH, this);
         messenger.unregisterIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_WORLD_UI_UNWATCH, this);
+        messenger.unregisterIncomingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_BILIBILI_PARTS_REPORT, this);
         messenger.unregisterOutgoingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_SNAPSHOT);
         messenger.unregisterOutgoingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_SYNC);
         messenger.unregisterOutgoingPluginChannel(plugin, MtvChannelProtocol.CHANNEL_REMOVE);
@@ -101,6 +142,8 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         worldUiWatchRegistry.clear();
         watchedChannelsByMtv.clear();
         lastControlStatesByPlayer.clear();
+        lastErrorSyncAtByPlayer.clear();
+        lastBiliPartsReportAtByPlayer.clear();
     }
 
     @Override
@@ -135,12 +178,40 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
             }
             if (MtvChannelProtocol.CHANNEL_WORLD_UI_UNWATCH.equals(channel)) {
                 handleWorldUiWatch(player, message, false);
+                return;
+            }
+            if (MtvChannelProtocol.CHANNEL_BILIBILI_PARTS_REPORT.equals(channel)) {
+                handleBilibiliPartsReport(player, message);
             }
         });
     }
 
+    private void handleBilibiliPartsReport(Player player, byte[] message) {
+        var service = this.multiPartService;
+        if (service == null || player == null) {
+            return;
+        }
+        long nowMs = clockMs.getAsLong();
+        Long lastAt = lastBiliPartsReportAtByPlayer.get(player.getUniqueId());
+        if (lastAt != null && nowMs - lastAt < 500L) {
+            return;
+        }
+        lastBiliPartsReportAtByPlayer.put(player.getUniqueId(), nowMs);
+        try {
+            var report = MtvChannelProtocol.decodeBilibiliPartsReport(message);
+            if (!channelService.isBvidReferencedByAnyChannel(report.bvid())) {
+                LOGGER.debug("Ignored Bilibili parts report for unreferenced bvid={} from player={}", report.bvid(), player.getName());
+                return;
+            }
+            service.acceptClientReportedParts(report);
+        } catch (Exception e) {
+            LOGGER.debug("Rejected invalid Bilibili parts report from player={}: {}", player.getName(), e.getMessage());
+        }
+    }
+
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
+        lastBiliPartsReportAtByPlayer.remove(event.getPlayer().getUniqueId());
         unregisterClient(event.getPlayer());
     }
 
@@ -161,7 +232,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         if (state == null) {
             return;
         }
-        long nowMs = System.currentTimeMillis();
+        long nowMs = clockMs.getAsLong();
         publishSnapshot(state, summarizeAudience(state, nowMs));
     }
 
@@ -169,17 +240,19 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         if (closed) {
             return;
         }
-        long nowMs = System.currentTimeMillis();
+        long nowMs = clockMs.getAsLong();
         for (String channelId : channelService.getAudienceSessionManager().getActiveChannelIds(nowMs)) {
             var state = channelService.getChannelState(channelId);
             if (state == null) {
                 continue;
             }
-            boolean hasMedia;
+            boolean activelyPlaying;
             synchronized (state) {
-                hasMedia = state.getPlayState().hasMedia();
+                var playState = state.getPlayState();
+                activelyPlaying = playState.hasMedia()
+                        && playState.getState() == ChannelPlaybackStatus.PLAYING;
             }
-            if (!hasMedia) {
+            if (!activelyPlaying) {
                 continue;
             }
             publishSnapshot(state, summarizeAudience(state, nowMs));
@@ -195,12 +268,11 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
             LOGGER.debug("Skip MTV channel snapshot publish: missing channel state for channel={}, player={}", channelId, player.getName());
             return;
         }
-        long nowMs = System.currentTimeMillis();
+        long nowMs = clockMs.getAsLong();
         var snapshot = toSnapshot(state, summarizeAudience(state, nowMs), nowMs);
         byte[] encoded = MtvChannelProtocol.encodeSnapshot(snapshot);
-        sendEncoded(player, MtvChannelProtocol.CHANNEL_SNAPSHOT, encoded, "send snapshot");
         sendEncoded(player, MtvChannelProtocol.CHANNEL_SYNC, encoded, "send sync");
-        LOGGER.debug("Published MTV channel snapshot to player: player={}, channel={}, revision={}, mediaUrl={}, paused={}, completed={}, audienceSuspended={}",
+        LOGGER.debug("Published MTV channel sync to player: player={}, channel={}, revision={}, mediaUrl={}, paused={}, completed={}, audienceSuspended={}",
                 player.getName(), snapshot.channelId(), snapshot.revision(), snapshot.mediaUrl(), snapshot.paused(), snapshot.completed(), snapshot.audienceSuspended());
     }
 
@@ -212,6 +284,9 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         LOGGER.debug("Invalidated MTV channel: channel={}, recipients={}", channelId, recipients);
         for (var entry : watchedChannelsByMtv.entrySet()) {
             if (channelId.equals(entry.getValue())) clearMtvWatch(entry.getKey());
+        }
+        for (var cooldowns : lastErrorSyncAtByPlayer.values()) {
+            cooldowns.remove(channelId);
         }
         channelService.getAudienceSessionManager().invalidateChannel(channelId);
     }
@@ -279,10 +354,10 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
             }
             if (result.accepted()) {
                 publishControlState(request.targetMtvUuid(), request.screenId());
-                // The requester is normally covered by publishControlState; force a
-                // direct send only when the watch registry dropped it (a transient
-                // entity read failure), otherwise their local UI never sees the change.
-                if (!worldUiWatchRegistry.watchers(request.targetMtvUuid()).contains(player.getUniqueId())) {
+                // Always force-sync state back to the requester for screen/volume controls
+                // so rapid or multi-screen toggles (like danmaku/brightness) never desync.
+                if (!worldUiWatchRegistry.watchers(request.targetMtvUuid()).contains(player.getUniqueId())
+                        || !request.operation().changesChannelRevision()) {
                     sendControlStateTo(player, request.targetMtvUuid(), request.screenId());
                 }
             }
@@ -320,7 +395,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
             worldUiWatchRegistry.watch(player.getUniqueId(), request.targetMtvUuid());
             removeEmptyWatchedChannels();
             watchedChannelsByMtv.put(request.targetMtvUuid(), binding.channelId());
-            sendControlState(player, target, true, null);
+            sendAllScreenControlStates(player, target, true);
             return Boolean.TRUE;
         }, ignored -> { });
     }
@@ -343,16 +418,27 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
             if (channel == null) {
                 return Boolean.TRUE;
             }
-            var screen = screenId == null ? null : target.findScreen(screenId);
-            if (screen == null) screen = target.getScreen();
             long revision;
             synchronized (channel) {
                 revision = channel.getRevision();
             }
-            for (UUID playerId : watcherIds) {
-                Player player = Bukkit.getPlayer(playerId);
-                if (player == null) continue;
-                sendControlState(player, target, binding, channel, screen, revision, false);
+            if (screenId != null) {
+                var screen = target.findScreen(screenId);
+                if (screen == null) screen = target.getScreen();
+                for (UUID playerId : watcherIds) {
+                    Player player = Bukkit.getPlayer(playerId);
+                    if (player == null) continue;
+                    sendControlState(player, target, binding, channel, screen, revision, false);
+                }
+            } else {
+                var screens = target.getScreens().isEmpty() ? java.util.List.of(target.getScreen()) : target.getScreens();
+                for (UUID playerId : watcherIds) {
+                    Player player = Bukkit.getPlayer(playerId);
+                    if (player == null) continue;
+                    for (var screen : screens) {
+                        sendControlState(player, target, binding, channel, screen, revision, false);
+                    }
+                }
             }
             return Boolean.TRUE;
         }, found -> {
@@ -382,6 +468,21 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
     /** Clears world UI watchers and cached state when an MTV entity is deleted. */
     public void onMtvRemoved(UUID mtvUuid) {
         clearMtvWatch(mtvUuid);
+    }
+
+    private void sendAllScreenControlStates(Player player, top.tobyprime.mcedia_mtv_plugin.model.ManagedMtvPlayer target, boolean force) {
+        if (player == null || target == null) return;
+        var binding = channelService.resolveBinding(target);
+        var channel = channelService.ensureChannelState(binding.channelId());
+        if (channel == null) return;
+        long revision;
+        synchronized (channel) {
+            revision = channel.getRevision();
+        }
+        var screens = target.getScreens().isEmpty() ? java.util.List.of(target.getScreen()) : target.getScreens();
+        for (var screen : screens) {
+            sendControlState(player, target, binding, channel, screen, revision, force);
+        }
     }
 
     private void sendControlState(Player player, top.tobyprime.mcedia_mtv_plugin.model.ManagedMtvPlayer target, boolean force, String screenId) {
@@ -428,12 +529,16 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         }
         try {
             channelService.getAudienceSessionManager().unsubscribe(player.getUniqueId(), request.channelId());
+            var cooldowns = lastErrorSyncAtByPlayer.get(player.getUniqueId());
+            if (cooldowns != null) {
+                cooldowns.remove(request.channelId());
+            }
         } catch (Exception e) {
             LOGGER.warn("Failed to handle MTV unsubscribe: player={}, channel={}", player.getName(), request.channelId(), e);
         }
     }
 
-    private void handleHeartbeat(Player player, byte[] message) {
+    void handleHeartbeat(Player player, byte[] message) {
         MtvAudienceHeartbeat heartbeat;
         try {
             heartbeat = MtvChannelProtocol.decodeHeartbeat(message);
@@ -447,7 +552,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
                 LOGGER.debug("Ignoring MTV heartbeat for unsubscribed channel: player={}, channel={}", player.getName(), heartbeat.channelId());
                 return;
             }
-            long nowMs = System.currentTimeMillis();
+            long nowMs = clockMs.getAsLong();
             var touch = audienceSessionManager.touch(
                     player.getUniqueId(),
                     heartbeat.channelId(),
@@ -476,7 +581,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
                 publishSnapshot(state, audience);
             }
             if (heartbeat.error()) {
-                publishSync(state, audience);
+                maybePublishErrorSyncTo(player, state, audience, nowMs);
             }
             if (heartbeat.completed()) {
                 maybePauseCompletedChannel(state, currentRevision, nowMs, audience);
@@ -533,12 +638,34 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         publish(state, audience, MtvChannelProtocol.CHANNEL_SNAPSHOT, "send snapshot");
     }
 
-    private void publishSync(ChannelRuntimeState state, AudienceSessionManager.AudienceSummary audience) {
-        publish(state, audience, MtvChannelProtocol.CHANNEL_SYNC, "send sync");
+    /**
+     * Sends a targeted CHANNEL_SYNC only to the erroring player, rate-limited by cooldown,
+     * so one failing client never forces a resync on healthy viewers or enters a retry storm.
+     */
+    private void maybePublishErrorSyncTo(Player player, ChannelRuntimeState state, AudienceSessionManager.AudienceSummary audience, long nowMs) {
+        if (closed || player == null || state == null) {
+            return;
+        }
+        String channelId = state.getChannelId();
+        var playerCooldowns = lastErrorSyncAtByPlayer.computeIfAbsent(player.getUniqueId(), ignored -> new ConcurrentHashMap<>());
+        AtomicBoolean shouldSend = new AtomicBoolean(false);
+        playerCooldowns.compute(channelId, (ignored, previous) -> {
+            if (previous != null && nowMs - previous < ERROR_SYNC_COOLDOWN_MS) {
+                return previous;
+            }
+            shouldSend.set(true);
+            return nowMs;
+        });
+        if (!shouldSend.get()) {
+            return;
+        }
+        var snapshot = toSnapshot(state, audience, nowMs);
+        byte[] payload = MtvChannelProtocol.encodeSnapshot(snapshot);
+        sendEncoded(player, MtvChannelProtocol.CHANNEL_SYNC, payload, "send error sync");
     }
 
     private void publish(ChannelRuntimeState state, AudienceSessionManager.AudienceSummary audience, String protocolChannel, String actionName) {
-        long nowMs = System.currentTimeMillis();
+        long nowMs = clockMs.getAsLong();
         var subscribers = channelService.getAudienceSessionManager().getSubscriberIds(state.getChannelId());
         if (subscribers.isEmpty()) {
             return;
@@ -546,7 +673,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         var snapshot = toSnapshot(state, audience, nowMs);
         byte[] payload = MtvChannelProtocol.encodeSnapshot(snapshot);
         for (UUID playerId : subscribers) {
-            Player player = Bukkit.getPlayer(playerId);
+            Player player = playerLookup.apply(playerId);
             if (player == null) {
                 continue;
             }
@@ -562,7 +689,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         byte[] payload = MtvChannelProtocol.encodeRemove(channelId);
         int recipients = 0;
         for (UUID playerId : subscribers) {
-            Player player = Bukkit.getPlayer(playerId);
+            Player player = playerLookup.apply(playerId);
             if (player == null) {
                 continue;
             }
@@ -573,7 +700,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
     }
 
     private void sendEncoded(Player player, String channel, byte[] payload, String actionName) {
-        runOnPlayer(player, actionName, () -> player.sendPluginMessage(plugin, channel, payload));
+        packetDispatcher.send(player, channel, payload, actionName);
     }
 
     private void sendControlResult(Player player, WorldUiControlResult result) {
@@ -609,6 +736,7 @@ public final class MtvChannelNetworkService implements PluginMessageListener, Li
         worldUiWatchRegistry.unwatch(player.getUniqueId());
         removeEmptyWatchedChannels();
         lastControlStatesByPlayer.remove(player.getUniqueId());
+        lastErrorSyncAtByPlayer.remove(player.getUniqueId());
         LOGGER.debug("Unregistered MTV client: player={}", player.getName());
     }
 

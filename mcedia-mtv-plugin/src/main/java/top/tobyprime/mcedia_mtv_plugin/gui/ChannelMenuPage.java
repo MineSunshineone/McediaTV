@@ -6,6 +6,7 @@ import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
 import java.util.UUID;
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.channel.ChannelPlaybackStatus;
 import top.tobyprime.mcedia_mtv_plugin.channel.ChannelRuntimeState;
 import top.tobyprime.mcedia_mtv_plugin.manager.MtvPlayerManager;
@@ -63,8 +64,13 @@ public class ChannelMenuPage extends GuiPage {
                 .summarize(channelId, state.getRevision(), System.currentTimeMillis());
         boolean paused = playState.getState() != ChannelPlaybackStatus.PLAYING;
         boolean audienceSuspended = audience.majoritySuspended();
-        String nowPlaying = playState.getMediaUrl().isBlank() ? "未设置"
-                : MtvGui.summarize(playState.getMediaUrl());
+        String mediaUrl = playState.getMediaUrl();
+        var multiPartService = context.multiPartService();
+        if (BilibiliMultiPartService.isSupportedBilibiliVideoInput(mediaUrl) && multiPartService.getCached(mediaUrl) == null) {
+            multiPartService.prefetch(mediaUrl);
+        }
+        String nowPlaying = mediaUrl.isBlank() ? "未设置"
+                : MtvGui.summarizeMediaUrl(mediaUrl, multiPartService);
         String runtimeStatus = audienceSuspended
                 ? (playState.getState() == ChannelPlaybackStatus.LOADING
                 ? "多数观众端当前因 decoder limit 挂起，加载可能不会立即完成"
@@ -101,7 +107,7 @@ public class ChannelMenuPage extends GuiPage {
                 boolean current = index == state.getPlaylistCursor();
                 inv.setItem(slot, item(
                         current ? Material.MUSIC_DISC_11 : Material.PAPER,
-                        (current ? "▶ " : "") + "#" + (index + 1) + " " + MtvGui.summarize(plItem.mediaUrl()),
+                        (current ? "▶ " : "") + "#" + (index + 1) + " " + MtvGui.summarizeMediaUrl(plItem.mediaUrl(), multiPartService),
                         "左键播放 / 右键删除",
                         "Shift左键移到最前 / Shift右键移到最后"));
             } else {
@@ -119,7 +125,14 @@ public class ChannelMenuPage extends GuiPage {
         inv.setItem(26, item(Material.COMPARATOR, "播放顺序", MtvGui.formatPlayOrderMode(state),
                 "点击切换"));
 
-        // ── Row 3 (27-35): Play/pause (above FF/RW) ──
+        // ── Row 3 (27-35): 选择分P + Play/pause (above FF/RW) ──
+        var cachedParts = BilibiliMultiPartService.isSupportedBilibiliVideoInput(mediaUrl)
+                ? multiPartService.getCached(mediaUrl) : null;
+        String partHint = cachedParts != null
+                ? "当前: P" + multiPartService.resolveCurrentPageNumber(mediaUrl) + " / 共 " + cachedParts.totalPages() + " P"
+                : "点击查看并切换 B 站多P视频分P";
+        inv.setItem(29, item(Material.BOOKSHELF, "§e📑 选择分P", partHint, "支持自由选P与全部分P连播"));
+
         var pauseIcon = paused ? Material.YELLOW_WOOL : Material.RED_WOOL;
         var pauseName = paused ? "▶ 播放" : "⏸ 暂停";
         inv.setItem(31, item(pauseIcon, pauseName, "当前: " + nowPlaying, "运行态: " + runtimeStatus));
@@ -199,7 +212,12 @@ public class ChannelMenuPage extends GuiPage {
             case 26 -> updateChannel(player, context, uuid, channelId,
                     context.manager().getChannelService()::cyclePlayOrderMode);
 
-            // ── Row 3: Pause (above) ──
+            // ── Row 3: 选择分P + Pause (above) ──
+            case 29 -> {
+                var st = context.newState();
+                st.put("channel_id", channelId);
+                context.navigateTo(player, MtvGui.GuiType.MULTI_PART_SELECT, uuid, null, st);
+            }
             case 31 -> updateChannel(player, context, uuid, channelId,
                     context.manager().getChannelService()::togglePause);
             // ── Row 5: Remote-style controls (底部) ──
@@ -253,9 +271,13 @@ public class ChannelMenuPage extends GuiPage {
                 if (uuid != null) {
                     updateChannel(player, context, uuid, channelId,
                             cid -> context.manager().getChannelService().insertNextAndPlay(cid, input));
+                    MultiPartSelectPage.notifyIfMultiPart(player, context, input);
                 } else {
                     boolean ok = context.manager().getChannelService().insertNextAndPlay(channelId, input);
-                    if (ok) context.delay(player, () -> context.refresh(player));
+                    if (ok) {
+                        MultiPartSelectPage.notifyIfMultiPart(player, context, input);
+                        context.delay(player, () -> context.refresh(player));
+                    }
                 }
             }
             case "channel_prepend" -> {

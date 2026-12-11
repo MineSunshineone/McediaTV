@@ -35,11 +35,17 @@ public final class MtvChannelProtocol {
     public static final String CHANNEL_WORLD_UI_WATCH = "mcedia_mtv:channel_world_ui_watch";
     public static final String CHANNEL_WORLD_UI_UNWATCH = "mcedia_mtv:channel_world_ui_unwatch";
     public static final String WORLD_UI_CONTROL_STATE = "mcedia_mtv:world_ui_control_state";
+    public static final String CHANNEL_BILIBILI_PARTS_REPORT = "mcedia_mtv:bilibili_parts_report";
     public static final int WORLD_UI_PROTOCOL_VERSION = 1;
     public static final int MAX_PLAYLIST_PAGE_ITEMS = 32;
     public static final int MAX_PLAYLIST_PAGE_BYTES = 24 * 1024;
     public static final int MAX_MEDIA_URL_LENGTH = 2_048;
     public static final int MAX_COLLECTION_URLS = 200;
+    public static final int MAX_BILIBILI_REPORT_PARTS = 200;
+    public static final int MAX_BILIBILI_BVID_LENGTH = 32;
+    public static final int MAX_BILIBILI_TITLE_LENGTH = 120;
+    public static final int MAX_BILIBILI_OWNER_LENGTH = 64;
+    public static final int MAX_BILIBILI_PART_TITLE_LENGTH = 80;
 
     private static final int MAX_CHANNEL_ID_LENGTH = 256;
     private static final int MAX_SCREEN_ID_LENGTH = 128;
@@ -726,9 +732,49 @@ public final class MtvChannelProtocol {
         return value;
     }
 
+    public static void writeBilibiliPartsReport(FriendlyByteBuf buffer, MtvBilibiliPartsReport report) {
+        if (report == null || report.bvid() == null || report.bvid().isBlank() || report.parts().isEmpty()) {
+            throw invalidPacket("bilibili parts report", "report is empty");
+        }
+        int count = Math.min(report.parts().size(), MAX_BILIBILI_REPORT_PARTS);
+        buffer.writeUtf(report.bvid(), MAX_BILIBILI_BVID_LENGTH);
+        buffer.writeUtf(report.title() == null ? "" : report.title(), MAX_BILIBILI_TITLE_LENGTH);
+        buffer.writeUtf(report.owner() == null ? "" : report.owner(), MAX_BILIBILI_OWNER_LENGTH);
+        buffer.writeVarInt(count);
+        for (int i = 0; i < count; i++) {
+            var part = report.parts().get(i);
+            buffer.writeVarInt(Math.max(1, part.page()));
+            buffer.writeVarInt(Math.max(0, part.durationSec()));
+            buffer.writeUtf(part.partTitle() == null ? "" : part.partTitle(), MAX_BILIBILI_PART_TITLE_LENGTH);
+        }
+    }
+
+    public static MtvBilibiliPartsReport readBilibiliPartsReport(FriendlyByteBuf buffer) {
+        String bvid = buffer.readUtf(MAX_BILIBILI_BVID_LENGTH);
+        String title = buffer.readUtf(MAX_BILIBILI_TITLE_LENGTH);
+        String owner = buffer.readUtf(MAX_BILIBILI_OWNER_LENGTH);
+        int count = buffer.readVarInt();
+        if (bvid.isBlank() || count <= 0 || count > MAX_BILIBILI_REPORT_PARTS) {
+            throw invalidPacket("bilibili parts report", "invalid bvid or part count");
+        }
+        var parts = new java.util.ArrayList<MtvBilibiliPartsReport.PartEntry>(count);
+        for (int i = 0; i < count; i++) {
+            int page = Math.max(1, buffer.readVarInt());
+            int durationSec = Math.max(0, buffer.readVarInt());
+            String partTitle = buffer.readUtf(MAX_BILIBILI_PART_TITLE_LENGTH);
+            parts.add(new MtvBilibiliPartsReport.PartEntry(page, durationSec, partTitle));
+        }
+        ensureFullyRead(buffer, "bilibili parts report");
+        return new MtvBilibiliPartsReport(bvid, title, owner, parts);
+    }
+
     private static byte[] toBytes(FriendlyByteBuf buffer) {
-        byte[] bytes = new byte[buffer.readableBytes()];
-        buffer.readBytes(bytes);
-        return bytes;
+        try {
+            byte[] bytes = new byte[buffer.readableBytes()];
+            buffer.readBytes(bytes);
+            return bytes;
+        } finally {
+            buffer.release();
+        }
     }
 }

@@ -4,6 +4,7 @@ import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.plugin.PluginManager;
 import org.bukkit.plugin.java.JavaPlugin;
 
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.channel.HudBindingService;
 import top.tobyprime.mcedia_mtv_plugin.channel.MigrationHelper;
 import top.tobyprime.mcedia_mtv_plugin.channel.MtvChannelNetworkService;
@@ -20,12 +21,13 @@ import top.tobyprime.mcedia_mtv_plugin.selector.MtvPlayerSelector;
 
 public final class McediaMtvPlugin extends JavaPlugin {
     private static final long AUDIENCE_TIMEOUT_MS = 30_000L;
-    private static final long CHANNEL_SYNC_INTERVAL_TICKS = 100L;
+    public static final long CHANNEL_SYNC_INTERVAL_TICKS = 200L;
 
     private MtvPlayerManager manager;
     private MtvGui gui;
     private MtvChannelNetworkService networkService;
     private HudBindingService hudBindingService;
+    private BilibiliMultiPartService multiPartService;
     private ScheduledTask audiencePruneTask;
     private ScheduledTask channelSyncTask;
 
@@ -51,11 +53,19 @@ public final class McediaMtvPlugin extends JavaPlugin {
         channelService.setRemoveListener(networkService::invalidateChannel);
 
         this.hudBindingService = new HudBindingService(this);
+        this.multiPartService = new BilibiliMultiPartService(getConfig().getString("bilibili.cookie", ""));
+        this.networkService.setMultiPartService(multiPartService);
 
         var controller = new MtvPeripheralController(manager);
         var playbackController = new MtvPlaybackController(manager);
         var selector = new MtvPlayerSelector(this, manager);
-        this.gui = new MtvGui(this, manager, controller, playbackController, selector, hudBindingService);
+        this.gui = new MtvGui(this, manager, controller, playbackController, selector, hudBindingService, multiPartService);
+        this.multiPartService.setPartsUpdatedListener(bvid -> {
+            var currentGui = this.gui;
+            if (currentGui != null) {
+                currentGui.refreshPlayersViewingMultiPart(bvid);
+            }
+        });
 
         var mtvCommand = new MtvCommand(gui);
         var command = getCommand("mtv");
@@ -65,9 +75,11 @@ public final class McediaMtvPlugin extends JavaPlugin {
         command.setExecutor(mtvCommand);
         command.setTabCompleter(mtvCommand);
 
-        this.audiencePruneTask = getServer().getGlobalRegionScheduler().runAtFixedRate(this, task ->
-                channelService.getAudienceSessionManager().pruneExpired(System.currentTimeMillis()),
-                20L, 20L);
+        this.audiencePruneTask = getServer().getGlobalRegionScheduler().runAtFixedRate(this, task -> {
+            long nowMs = System.currentTimeMillis();
+            channelService.getAudienceSessionManager().pruneExpired(nowMs);
+            channelService.advanceLoadingChannels(nowMs);
+        }, 20L, 20L);
         this.channelSyncTask = getServer().getGlobalRegionScheduler().runAtFixedRate(this, task ->
                         networkService.publishPeriodicUpdates(),
                 CHANNEL_SYNC_INTERVAL_TICKS, CHANNEL_SYNC_INTERVAL_TICKS);
@@ -125,6 +137,14 @@ public final class McediaMtvPlugin extends JavaPlugin {
                 getLogger().warning("Failed to shut down MTV GUI: " + e.getMessage());
             }
             gui = null;
+        }
+        if (multiPartService != null) {
+            try {
+                multiPartService.shutdown();
+            } catch (Exception e) {
+                getLogger().warning("Failed to shut down Bilibili multi-part service: " + e.getMessage());
+            }
+            multiPartService = null;
         }
         if (currentManager != null) {
             try {

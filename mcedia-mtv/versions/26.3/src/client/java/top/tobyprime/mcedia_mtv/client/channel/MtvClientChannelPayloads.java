@@ -47,6 +47,7 @@ public final class MtvClientChannelPayloads {
         PayloadTypeRegistry.serverboundPlay().register(MtvWorldUiControlRequestPayload.TYPE, MtvWorldUiControlRequestPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(MtvWorldUiWatchPayload.TYPE, MtvWorldUiWatchPayload.CODEC);
         PayloadTypeRegistry.serverboundPlay().register(MtvWorldUiUnwatchPayload.TYPE, MtvWorldUiUnwatchPayload.CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(MtvBilibiliPartsReportPayload.TYPE, MtvBilibiliPartsReportPayload.CODEC);
         ClientPlayNetworking.registerGlobalReceiver(MtvChannelClientSnapshotPayload.TYPE, (payload, context) ->
                 safeHandle("snapshot", payload.snapshot().channelId(), payload.snapshot().revision(), () ->
                         ClientChannelPlaybackManager.getInstance().onSnapshot(payload.snapshot())));
@@ -94,6 +95,7 @@ public final class MtvClientChannelPayloads {
         WorldUiPlaylistCache.getInstance().clear();
         MtvWorldUiRenderResources.getInstance().clear();
         WorldUiControlStateCache.getInstance().clear();
+        MtvBilibiliPartsReporter.clearSession();
         LOGGER.info("Open MTV client channel state: server={}, existing sessions retained for join payloads",
                 client.getCurrentServer() == null ? "singleplayer" : client.getCurrentServer().ip);
     }
@@ -111,5 +113,6 @@ public final class MtvClientChannelPayloads {
         WorldUiPlaylistCache.getInstance().clear();
         MtvWorldUiRenderResources.getInstance().clear();
         WorldUiControlStateCache.getInstance().clear();
+        MtvBilibiliPartsReporter.clearSession();
     }
 }

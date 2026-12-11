@@ -4,6 +4,7 @@ import net.kyori.adventure.text.Component;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
+import top.tobyprime.mcedia_mtv_plugin.bilibili.BilibiliMultiPartService;
 import top.tobyprime.mcedia_mtv_plugin.manager.MtvPlayerManager;
 import top.tobyprime.mcedia_mtv_plugin.model.ManagedMtvPlayer;
 
@@ -79,6 +80,31 @@ public class RemoteMenuPage extends GuiPage {
             inv.setItem(35, item(Material.RED_CONCRETE,
                     "§c− §7减小音量", "§7当前: §f" + volStr, "§7点击 −0.1"));
 
+            // ── 中央: 📑 选择分P / 当前播放信息 ──
+            String mediaUrl = channelState != null ? channelState.getPlayState().getMediaUrl() : "";
+            var multiPartService = context.multiPartService();
+            String nowPlayingSummary = MtvGui.summarizeMediaUrl(mediaUrl, multiPartService);
+            boolean isBiliVideo = BilibiliMultiPartService.isSupportedBilibiliVideoInput(mediaUrl);
+            var cachedParts = isBiliVideo ? multiPartService.getCached(mediaUrl) : null;
+            if (isBiliVideo && cachedParts == null) {
+                multiPartService.prefetch(mediaUrl);
+            }
+            String partStatusLore;
+            if (!isBiliVideo) {
+                partStatusLore = "§7仅 B 站视频支持选P与全部分P连播";
+            } else if (cachedParts != null) {
+                int currentP = multiPartService.resolveCurrentPageNumber(mediaUrl);
+                partStatusLore = cachedParts.isMultiPart()
+                        ? "§a当前: P" + currentP + " / 共 " + cachedParts.totalPages() + " P（点击切换分P）"
+                        : "§7当前视频共 1 P（点击查看详情）";
+            } else {
+                partStatusLore = "§7点击加载并选择 B 站分P / 一键导入连播";
+            }
+            inv.setItem(22, item(Material.BOOKSHELF,
+                    "§e📑 选择分P",
+                    "§7当前: §f" + nowPlayingSummary,
+                    partStatusLore));
+
             // ── Row 4 (36-44): ⏸ 暂停 — 居中 ──
             boolean paused = channelState != null && channelState.isPaused();
             inv.setItem(40, item(
@@ -150,6 +176,13 @@ public class RemoteMenuPage extends GuiPage {
                 }
 
                 // ── Row 3: 📻 频道 + 右栏音量┐ ──
+                case 22 -> {
+                    if (!canManage(player, context, snap)) return;
+                    var binding = context.manager().getChannelService().resolveBinding(snap);
+                    var st = context.newState();
+                    st.put("channel_id", binding.channelId());
+                    context.navigateTo(player, MtvGui.GuiType.MULTI_PART_SELECT, uuid, null, st);
+                }
                 case 27 -> {
                     if (!canManage(player, context, snap)) return;
                     var binding = context.manager().getChannelService().resolveBinding(snap);
@@ -244,6 +277,7 @@ public class RemoteMenuPage extends GuiPage {
                                 player.sendMessage("设置URL失败。");
                                 return;
                             }
+                            MultiPartSelectPage.notifyIfMultiPart(player, context, input);
                             context.refresh(player);
                         }));
             });

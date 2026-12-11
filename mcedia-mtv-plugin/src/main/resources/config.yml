@@ -3,3 +3,7 @@ world-ui:
     control-per-second: 10
     page-per-second: 4
     watch-per-second: 2
+
+bilibili:
+  # 可选：若服务器公网 IP 被 B 站严格 412 限流且希望无客户端上报时也能获取分 P 标题，可填入 B 站 Cookie（如 SESSDATA=...; buvid3=...）
+  cookie: ""

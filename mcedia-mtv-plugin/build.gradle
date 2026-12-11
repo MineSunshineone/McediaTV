@@ -38,6 +38,16 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher:1.11.4")
 }
 
+configurations.configureEach {
+    resolutionStrategy.eachDependency { details ->
+        if (details.requested.group == 'net.kyori'
+                && details.requested.name == 'adventure-text-serializer-ansi'
+                && (details.requested.version == null || details.requested.version.isEmpty())) {
+            details.useVersion('4.26.1')
+        }
+    }
+}
+
 // ========== 运行为服务端 ==========
 tasks {
     runServer {

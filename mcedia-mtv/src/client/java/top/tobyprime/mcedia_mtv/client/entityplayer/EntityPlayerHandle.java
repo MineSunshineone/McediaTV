@@ -35,6 +35,7 @@ public class EntityPlayerHandle {
     private static final Identifier DEFAULT_BACKGROUND_TEXTURE = Identifier.fromNamespaceAndPath("mcedia", "textures/gui/idle_screen.png");
     private static final float DEFAULT_SCREEN_WIDTH = 1.6F;
     private static final float DEFAULT_SCREEN_HEIGHT = 0.9F;
+    static final float ACTIVE_RANGE_HYSTERESIS_BLOCKS = 2.0F;
 
     private final ItemDisplay display;
     private final Map<String, RuntimePeripheralHandle> runtimePeripherals = new LinkedHashMap<>();
@@ -44,6 +45,7 @@ public class EntityPlayerHandle {
     private boolean channelAttached;
     private @Nullable PlayerHost standbyHost;
     private boolean powered = true;
+    private boolean withinActiveRange;
     private boolean missingHostConfigLogged;
     private @Nullable CustomData lastCustomData;
     private HostConfig lastParsedConfig = HostConfig.DEFAULT;
@@ -303,6 +305,8 @@ public class EntityPlayerHandle {
         screen.setFillMode(config.fillMode());
         screen.setBackgroundTextureId(config.backgroundTextureId());
         screen.setDanmakuVisible(config.danmakuVisible());
+        top.tobyprime.mcedia_mtv.client.channel.worldui.WorldUiControlStateCache.getInstance()
+                .syncScreenVisuals(display.getUUID(), config.id(), config.minBrightness(), config.danmakuVisible());
         // MTV renders its own interactive timeline, including for entities saved before the migration.
         screen.setProgressBarVisible(false);
 
@@ -527,14 +531,26 @@ public class EntityPlayerHandle {
 
     private boolean isWithinActiveRange(float maxActiveRange) {
         if (maxActiveRange <= 0.0F) {
+            withinActiveRange = true;
             return true;
         }
         var clientPlayer = Minecraft.getInstance().player;
         if (clientPlayer == null || clientPlayer.level() != display.level()) {
+            withinActiveRange = false;
             return false;
         }
-        double maxDistanceSquared = maxActiveRange * maxActiveRange;
-        return clientPlayer.distanceToSqr(display) <= maxDistanceSquared;
+        withinActiveRange = isWithinActiveRange(clientPlayer.distanceToSqr(display), maxActiveRange, withinActiveRange);
+        return withinActiveRange;
+    }
+
+    static boolean isWithinActiveRange(double distanceSquared, float maxActiveRange, boolean currentlyWithinRange) {
+        if (maxActiveRange <= 0.0F) {
+            return true;
+        }
+        double threshold = currentlyWithinRange
+                ? (double) maxActiveRange + ACTIVE_RANGE_HYSTERESIS_BLOCKS
+                : (double) maxActiveRange;
+        return distanceSquared <= threshold * threshold;
     }
 
     public void destroy(String reason) {
@@ -566,6 +582,7 @@ public class EntityPlayerHandle {
         channelSession = null;
         channelId = null;
         powered = true;
+        withinActiveRange = false;
         lastCustomData = null;
         lastParsedConfig = HostConfig.DEFAULT;
         hasLastTransform = false;
